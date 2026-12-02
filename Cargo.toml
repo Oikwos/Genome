@@ -30,7 +30,8 @@ serde_json = "1"
 uuid = { version = "1", features = ["v4", "serde"] }
 chrono = { version = "0.4", features = ["serde"] }
 git2 = "0.19"
-jsonwebtoken = "10"
+# v10 n'embarque plus de crypto par defaut : sans backend, encode/decode paniquent.
+jsonwebtoken = { version = "10", features = ["rust_crypto"] }
 argon2 = "0.5"
 anyhow = "1"
 thiserror = "1"
