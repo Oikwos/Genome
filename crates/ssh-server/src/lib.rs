@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 
-use russh::keys::{Algorithm, PrivateKey, PublicKey};
+use russh::keys::{Algorithm, PrivateKey};
 use russh::server::{Auth, Config as RusshConfig, Handler, Msg, Server as RusshServer, Session};
 use russh::{Channel, ChannelId};
 use hiqlite::params;
@@ -222,8 +222,9 @@ impl Handler for GitSshHandler {
     async fn auth_publickey(
         &mut self,
         user: &str,
-        public_key: &PublicKey,
+        key: russh::server::VerifiedPublicKey<'_>,
     ) -> std::result::Result<Auth, Self::Error> {
+        let public_key = key.public_key;
         let key_line = match public_key.to_openssh() {
             Ok(line) => line,
             Err(_) => return Ok(Auth::reject()),
