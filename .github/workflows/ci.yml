@@ -1,0 +1,19 @@
+name: CI
+
+# docker-publish.yml ne se declenche que sur `main`, alors que la branche par
+# defaut est `master` : sans ce workflow, aucune PR n'etait verifiee.
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+jobs:
+  rust:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libssl-dev pkg-config cmake
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo check --locked --workspace --all-targets
+      - run: cargo test --locked --workspace --no-fail-fast
