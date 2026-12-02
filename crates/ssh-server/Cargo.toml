@@ -15,7 +15,7 @@ anyhow = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 uuid = { workspace = true }
-russh = "0.62"
+russh = "0.65"
 rand = "0.10"
 async-trait = "0.1"
 bytes = "1"
