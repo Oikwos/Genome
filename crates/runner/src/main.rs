@@ -103,7 +103,11 @@ async fn main() -> anyhow::Result<()> {
         ),
     };
     let runner_id = std::env::var("GENOME_RUNNER_ID").unwrap_or_else(|_| Uuid::new_v4().to_string());
-    let http = reqwest::Client::new();
+    // Pas de long polling ni de téléchargement : claim et complete sont de courtes requêtes JSON.
+    let http = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(60))
+        .build()?;
 
     tracing::info!("runner started (id={runner_id}), polling {server_url} every 5s");
 
@@ -176,7 +180,10 @@ async fn handle_job(
     }
 
     let payload: CiJobPayload = serde_json::from_str(&job.payload)?;
-    let archive = base64_decode(&payload.repo_archive_b64).unwrap_or_default();
+    use base64::Engine;
+    let archive = base64::engine::general_purpose::STANDARD
+        .decode(&payload.repo_archive_b64)
+        .unwrap_or_default();
 
     let logs = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
     let logs_clone = logs.clone();
@@ -244,16 +251,3 @@ fn entity_kind_dev_workspace() -> &'static str {
     "dev_workspace_action"
 }
 
-/// Minimal base64 decode without pulling in a new dependency, matching the
-/// small hand-rolled alphabet used elsewhere. Payloads are produced by the
-/// server side, which is expected to use the standard `base64` crate; this
-/// decodes standard (non-URL-safe) base64 with padding.
-fn base64_decode(input: &str) -> Option<Vec<u8>> {
-    if input.is_empty() {
-        return Some(Vec::new());
-    }
-    use base64::Engine;
-    base64::engine::general_purpose::STANDARD
-        .decode(input)
-        .ok()
-}

@@ -258,6 +258,19 @@ async fn repo_permission(
     ))
 }
 
+/// Errors with "forbidden" unless the user has at least `min` permission on the repository.
+async fn require_perm(
+    app: &AppContext,
+    repo: &entity::repository::Model,
+    user_id: Uuid,
+    min: Permission,
+) -> async_graphql::Result<()> {
+    if repo_permission(app, repo, user_id).await? < Some(min) {
+        return Err(async_graphql::Error::new("forbidden"));
+    }
+    Ok(())
+}
+
 /// Errors unless the given user is an owner or admin of the organization
 /// (used to gate org membership management mutations).
 async fn require_org_admin(app: &AppContext, org_id: Uuid, user_id: Uuid) -> async_graphql::Result<()> {
@@ -649,10 +662,7 @@ impl MutationRoot {
         let claims = require_user(req)?;
 
         let repo = find_repo(app, repo_id).await?;
-        let perm = repo_permission(app, &repo, claims.sub).await?;
-        if perm != Some(Permission::Admin) {
-            return Err(async_graphql::Error::new("forbidden"));
-        }
+        require_perm(app, &repo, claims.sub, Permission::Admin).await?;
 
         let owner_login = resolve_owner_login(&app.db, &repo.owner_type, repo.owner_id)
             .await
@@ -686,10 +696,7 @@ impl MutationRoot {
         let claims = require_user(req)?;
 
         let mut repo = find_repo(app, repo_id).await?;
-        let perm = repo_permission(app, &repo, claims.sub).await?;
-        if perm != Some(Permission::Admin) {
-            return Err(async_graphql::Error::new("forbidden"));
-        }
+        require_perm(app, &repo, claims.sub, Permission::Admin).await?;
 
         if new_name == repo.name {
             return Ok(RepositoryObject::from_model(&app.db, repo).await);
@@ -757,10 +764,7 @@ impl MutationRoot {
         let claims = require_user(req)?;
 
         let mut repo = find_repo(app, repo_id).await?;
-        let perm = repo_permission(app, &repo, claims.sub).await?;
-        if perm != Some(Permission::Admin) {
-            return Err(async_graphql::Error::new("forbidden"));
-        }
+        require_perm(app, &repo, claims.sub, Permission::Admin).await?;
 
         if let Some(description) = description {
             app.db
@@ -802,10 +806,7 @@ impl MutationRoot {
         let claims = require_user(req)?;
 
         let source_repo = find_repo(app, repo_id).await?;
-        let perm = repo_permission(app, &source_repo, claims.sub).await?;
-        if perm.is_none() {
-            return Err(async_graphql::Error::new("forbidden"));
-        }
+        require_perm(app, &source_repo, claims.sub, Permission::Read).await?;
 
         let dest_owner = app
             .db
@@ -896,10 +897,7 @@ impl MutationRoot {
         let claims = require_user(req)?;
 
         let repo = find_repo(app, repo_id).await?;
-        let perm = repo_permission(app, &repo, claims.sub).await?;
-        if perm.is_none() {
-            return Err(async_graphql::Error::new("forbidden"));
-        }
+        require_perm(app, &repo, claims.sub, Permission::Read).await?;
 
         let existing_count = app
             .db
@@ -989,10 +987,7 @@ impl MutationRoot {
             .next()
             .ok_or_else(|| async_graphql::Error::new("issue not found"))?;
         let repo = find_repo(app, issue.repo_id).await?;
-        let perm = repo_permission(app, &repo, claims.sub).await?;
-        if perm < Some(Permission::Write) {
-            return Err(async_graphql::Error::new("forbidden"));
-        }
+        require_perm(app, &repo, claims.sub, Permission::Write).await?;
 
         if let Some(state) = &state {
             let valid_states = [entity::issue::state::OPEN, entity::issue::state::CLOSED];
@@ -1076,10 +1071,7 @@ impl MutationRoot {
             .next()
             .ok_or_else(|| async_graphql::Error::new("issue not found"))?;
         let repo = find_repo(app, issue.repo_id).await?;
-        let perm = repo_permission(app, &repo, claims.sub).await?;
-        if perm.is_none() {
-            return Err(async_graphql::Error::new("forbidden"));
-        }
+        require_perm(app, &repo, claims.sub, Permission::Read).await?;
 
         let id = Uuid::new_v4();
         let created_at = Utc::now();
@@ -1139,10 +1131,7 @@ impl MutationRoot {
         let claims = require_user(req)?;
 
         let repo = find_repo(app, repo_id).await?;
-        let perm = repo_permission(app, &repo, claims.sub).await?;
-        if perm.is_none() {
-            return Err(async_graphql::Error::new("forbidden"));
-        }
+        require_perm(app, &repo, claims.sub, Permission::Read).await?;
 
         let existing_count = app
             .db
@@ -1241,10 +1230,7 @@ impl MutationRoot {
             .next()
             .ok_or_else(|| async_graphql::Error::new("pull request not found"))?;
         let repo = find_repo(app, pr.repo_id).await?;
-        let perm = repo_permission(app, &repo, claims.sub).await?;
-        if perm < Some(Permission::Write) {
-            return Err(async_graphql::Error::new("forbidden"));
-        }
+        require_perm(app, &repo, claims.sub, Permission::Write).await?;
 
         // Enforce branch protection: if any active rule for this repo matches
         // the PR's target branch and requires a minimum number of approved
@@ -1401,10 +1387,7 @@ impl MutationRoot {
             .next()
             .ok_or_else(|| async_graphql::Error::new("pull request not found"))?;
         let repo = find_repo(app, pr.repo_id).await?;
-        let perm = repo_permission(app, &repo, claims.sub).await?;
-        if perm < Some(Permission::Write) {
-            return Err(async_graphql::Error::new("forbidden"));
-        }
+        require_perm(app, &repo, claims.sub, Permission::Write).await?;
         if pr.state != entity::pull_request::state::OPEN {
             return Err(async_graphql::Error::new(format!(
                 "cannot close pull request in state '{}'",
@@ -1465,10 +1448,7 @@ impl MutationRoot {
         let claims = require_user(req)?;
 
         let repo = find_repo(app, repo_id).await?;
-        let perm = repo_permission(app, &repo, claims.sub).await?;
-        if perm < Some(Permission::Write) {
-            return Err(async_graphql::Error::new("forbidden"));
-        }
+        require_perm(app, &repo, claims.sub, Permission::Write).await?;
 
         let owner_login = resolve_owner_login(&app.db, &repo.owner_type, repo.owner_id)
             .await
@@ -1508,10 +1488,7 @@ impl MutationRoot {
         let claims = require_user(req)?;
 
         let repo = find_repo(app, repo_id).await?;
-        let perm = repo_permission(app, &repo, claims.sub).await?;
-        if perm != Some(Permission::Admin) {
-            return Err(async_graphql::Error::new("forbidden"));
-        }
+        require_perm(app, &repo, claims.sub, Permission::Admin).await?;
 
         let id = Uuid::new_v4();
         let created_at = Utc::now();
@@ -1566,10 +1543,7 @@ impl MutationRoot {
             .next()
             .ok_or_else(|| async_graphql::Error::new("pull request not found"))?;
         let repo = find_repo(app, pr.repo_id).await?;
-        let perm = repo_permission(app, &repo, claims.sub).await?;
-        if perm.is_none() {
-            return Err(async_graphql::Error::new("forbidden"));
-        }
+        require_perm(app, &repo, claims.sub, Permission::Read).await?;
 
         let valid_states = [
             entity::pr_review::state::APPROVED,
@@ -1635,10 +1609,7 @@ impl MutationRoot {
             .next()
             .ok_or_else(|| async_graphql::Error::new("pull request not found"))?;
         let repo = find_repo(app, pr.repo_id).await?;
-        let perm = repo_permission(app, &repo, claims.sub).await?;
-        if perm.is_none() {
-            return Err(async_graphql::Error::new("forbidden"));
-        }
+        require_perm(app, &repo, claims.sub, Permission::Read).await?;
 
         let id = Uuid::new_v4();
         let created_at = Utc::now();
@@ -1862,10 +1833,7 @@ impl MutationRoot {
         let claims = require_user(req)?;
 
         let repo = find_repo(app, repo_id).await?;
-        let perm = repo_permission(app, &repo, claims.sub).await?;
-        if perm != Some(Permission::Admin) {
-            return Err(async_graphql::Error::new("forbidden"));
-        }
+        require_perm(app, &repo, claims.sub, Permission::Admin).await?;
 
         let collaborator = app
             .db
@@ -1902,10 +1870,7 @@ impl MutationRoot {
         let claims = require_user(req)?;
 
         let repo = find_repo(app, repo_id).await?;
-        let perm = repo_permission(app, &repo, claims.sub).await?;
-        if perm != Some(Permission::Admin) {
-            return Err(async_graphql::Error::new("forbidden"));
-        }
+        require_perm(app, &repo, claims.sub, Permission::Admin).await?;
 
         let affected = app
             .db
@@ -1931,10 +1896,7 @@ impl MutationRoot {
         let claims = require_user(req)?;
 
         let repo = find_repo(app, repo_id).await?;
-        let perm = repo_permission(app, &repo, claims.sub).await?;
-        if perm < Some(Permission::Write) {
-            return Err(async_graphql::Error::new("forbidden"));
-        }
+        require_perm(app, &repo, claims.sub, Permission::Write).await?;
 
         let owner_login = resolve_owner_login(&app.db, &repo.owner_type, repo.owner_id)
             .await
@@ -2400,10 +2362,7 @@ impl MutationRoot {
         let claims = require_user(req)?;
 
         let repo = find_repo(app, repo_id).await?;
-        let perm = repo_permission(app, &repo, claims.sub).await?;
-        if perm < Some(Permission::Write) {
-            return Err(async_graphql::Error::new("forbidden"));
-        }
+        require_perm(app, &repo, claims.sub, Permission::Write).await?;
 
         let id = Uuid::new_v4();
         app.db
@@ -2441,10 +2400,7 @@ impl MutationRoot {
             .next()
             .ok_or_else(|| async_graphql::Error::new("issue not found"))?;
         let repo = find_repo(app, issue.repo_id).await?;
-        let perm = repo_permission(app, &repo, claims.sub).await?;
-        if perm < Some(Permission::Write) {
-            return Err(async_graphql::Error::new("forbidden"));
-        }
+        require_perm(app, &repo, claims.sub, Permission::Write).await?;
 
         let label = app
             .db
@@ -2497,10 +2453,7 @@ impl MutationRoot {
             .next()
             .ok_or_else(|| async_graphql::Error::new("issue not found"))?;
         let repo = find_repo(app, issue.repo_id).await?;
-        let perm = repo_permission(app, &repo, claims.sub).await?;
-        if perm < Some(Permission::Write) {
-            return Err(async_graphql::Error::new("forbidden"));
-        }
+        require_perm(app, &repo, claims.sub, Permission::Write).await?;
 
         app.db
             .execute(
@@ -2528,10 +2481,7 @@ impl MutationRoot {
         let claims = require_user(req)?;
 
         let repo = find_repo(app, repo_id).await?;
-        let perm = repo_permission(app, &repo, claims.sub).await?;
-        if perm < Some(Permission::Write) {
-            return Err(async_graphql::Error::new("forbidden"));
-        }
+        require_perm(app, &repo, claims.sub, Permission::Write).await?;
 
         let id = Uuid::new_v4();
         let created_at = Utc::now();
@@ -2582,10 +2532,7 @@ impl MutationRoot {
             .next()
             .ok_or_else(|| async_graphql::Error::new("issue not found"))?;
         let repo = find_repo(app, issue.repo_id).await?;
-        let perm = repo_permission(app, &repo, claims.sub).await?;
-        if perm < Some(Permission::Write) {
-            return Err(async_graphql::Error::new("forbidden"));
-        }
+        require_perm(app, &repo, claims.sub, Permission::Write).await?;
 
         if let Some(mid) = milestone_id {
             let milestone = app
@@ -2627,10 +2574,7 @@ impl MutationRoot {
         let claims = require_user(req)?;
 
         let repo = find_repo(app, repo_id).await?;
-        let perm = repo_permission(app, &repo, claims.sub).await?;
-        if perm < Some(Permission::Write) {
-            return Err(async_graphql::Error::new("forbidden"));
-        }
+        require_perm(app, &repo, claims.sub, Permission::Write).await?;
 
         let id = Uuid::new_v4();
         let created_at = Utc::now();
@@ -2670,10 +2614,7 @@ impl MutationRoot {
             .next()
             .ok_or_else(|| async_graphql::Error::new("project not found"))?;
         let repo = find_repo(app, project.repo_id).await?;
-        let perm = repo_permission(app, &repo, claims.sub).await?;
-        if perm < Some(Permission::Write) {
-            return Err(async_graphql::Error::new("forbidden"));
-        }
+        require_perm(app, &repo, claims.sub, Permission::Write).await?;
 
         let id = Uuid::new_v4();
         app.db
@@ -2725,10 +2666,7 @@ impl MutationRoot {
             .next()
             .ok_or_else(|| async_graphql::Error::new("project not found"))?;
         let repo = find_repo(app, project.repo_id).await?;
-        let perm = repo_permission(app, &repo, claims.sub).await?;
-        if perm < Some(Permission::Write) {
-            return Err(async_graphql::Error::new("forbidden"));
-        }
+        require_perm(app, &repo, claims.sub, Permission::Write).await?;
 
         let issue = app
             .db
@@ -2809,10 +2747,7 @@ impl MutationRoot {
         let claims = require_user(req)?;
 
         let repo = find_repo(app, repo_id).await?;
-        let perm = repo_permission(app, &repo, claims.sub).await?;
-        if perm != Some(Permission::Admin) {
-            return Err(async_graphql::Error::new("forbidden"));
-        }
+        require_perm(app, &repo, claims.sub, Permission::Admin).await?;
 
         let key = secrets_encryption_key().map_err(|e| async_graphql::Error::new(e.to_string()))?;
         let encrypted_value = actions::encrypt_secret(&key, &value);
@@ -2864,10 +2799,7 @@ impl MutationRoot {
         let claims = require_user(req)?;
 
         let repo = find_repo(app, repo_id).await?;
-        let perm = repo_permission(app, &repo, claims.sub).await?;
-        if perm != Some(Permission::Admin) {
-            return Err(async_graphql::Error::new("forbidden"));
-        }
+        require_perm(app, &repo, claims.sub, Permission::Admin).await?;
 
         let sync_interval_minutes = sync_interval_minutes.unwrap_or(60);
 
@@ -2992,10 +2924,7 @@ impl MutationRoot {
         let claims = require_user(req)?;
 
         let repo = find_repo(app, repo_id).await?;
-        let perm = repo_permission(app, &repo, claims.sub).await?;
-        if perm != Some(Permission::Admin) {
-            return Err(async_graphql::Error::new("forbidden"));
-        }
+        require_perm(app, &repo, claims.sub, Permission::Admin).await?;
 
         let id = Uuid::new_v4();
         let events_json = serde_json::to_string(&events).unwrap_or_else(|_| "[]".to_string());
@@ -3039,10 +2968,7 @@ impl MutationRoot {
             .next()
             .ok_or_else(|| async_graphql::Error::new("webhook not found"))?;
         let repo = find_repo(app, webhook.repo_id).await?;
-        let perm = repo_permission(app, &repo, claims.sub).await?;
-        if perm != Some(Permission::Admin) {
-            return Err(async_graphql::Error::new("forbidden"));
-        }
+        require_perm(app, &repo, claims.sub, Permission::Admin).await?;
 
         if let Some(target_url) = target_url {
             app.db
@@ -3089,10 +3015,7 @@ impl MutationRoot {
             .next()
             .ok_or_else(|| async_graphql::Error::new("webhook not found"))?;
         let repo = find_repo(app, webhook.repo_id).await?;
-        let perm = repo_permission(app, &repo, claims.sub).await?;
-        if perm != Some(Permission::Admin) {
-            return Err(async_graphql::Error::new("forbidden"));
-        }
+        require_perm(app, &repo, claims.sub, Permission::Admin).await?;
 
         app.db
             .execute("DELETE FROM webhooks WHERE id = ?1", params!(webhook_id.to_string()))
@@ -3118,10 +3041,7 @@ impl MutationRoot {
             .next()
             .ok_or_else(|| async_graphql::Error::new("label not found"))?;
         let repo = find_repo(app, label.repo_id).await?;
-        let perm = repo_permission(app, &repo, claims.sub).await?;
-        if perm < Some(Permission::Write) {
-            return Err(async_graphql::Error::new("forbidden"));
-        }
+        require_perm(app, &repo, claims.sub, Permission::Write).await?;
 
         app.db
             .execute(
@@ -3154,10 +3074,7 @@ impl MutationRoot {
             .next()
             .ok_or_else(|| async_graphql::Error::new("milestone not found"))?;
         let repo = find_repo(app, milestone.repo_id).await?;
-        let perm = repo_permission(app, &repo, claims.sub).await?;
-        if perm < Some(Permission::Write) {
-            return Err(async_graphql::Error::new("forbidden"));
-        }
+        require_perm(app, &repo, claims.sub, Permission::Write).await?;
 
         app.db
             .execute(

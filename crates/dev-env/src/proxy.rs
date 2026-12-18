@@ -13,7 +13,11 @@ pub async fn proxy_to_workspace(
     req_path: &str,
     req: Request,
 ) -> Result<Response> {
-    let client = reqwest::Client::new();
+    // Réponse entièrement mise en mémoire : un délai total est donc sûr.
+    let client = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(5))
+        .timeout(std::time::Duration::from_secs(300))
+        .build()?;
 
     let method = reqwest::Method::from_bytes(req.method().as_str().as_bytes())
         .unwrap_or(reqwest::Method::GET);
