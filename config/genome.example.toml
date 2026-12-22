@@ -45,3 +45,8 @@ secrets_encryption_key = "change-me-32-bytes-base64-encoded=="
 #   openssl rand -hex 32
 # Env: ADMIN_BOOTSTRAP_TOKEN
 # admin_bootstrap_token = "change-me"
+
+# Optional. Set to `true` to let webhooks and repository mirrors reach
+# private, loopback and link-local addresses. Refused by default.
+# Env: ALLOW_PRIVATE_NETWORK_TARGETS
+# allow_private_network_targets = false

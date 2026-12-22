@@ -1,3 +1,7 @@
+mod guard;
+
+pub use guard::NetGuard;
+
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
 use uuid::Uuid;
@@ -7,19 +11,12 @@ type HmacSha256 = Hmac<Sha256>;
 #[derive(Clone)]
 pub struct WebhookDispatcher {
     db: hiqlite::Client,
-    client: reqwest::Client,
+    guard: NetGuard,
 }
 
 impl WebhookDispatcher {
-    pub fn new(db: hiqlite::Client) -> Self {
-        Self {
-            db,
-            client: reqwest::Client::builder()
-                .connect_timeout(std::time::Duration::from_secs(5))
-                .timeout(std::time::Duration::from_secs(10))
-                .build()
-                .expect("webhook HTTP client"),
-        }
+    pub fn new(db: hiqlite::Client, guard: NetGuard) -> Self {
+        Self { db, guard }
     }
 
     /// Finds all active webhooks on `repo_id` subscribed to `event_name` and
@@ -53,7 +50,7 @@ impl WebhookDispatcher {
                 continue;
             }
 
-            let client = self.client.clone();
+            let guard = self.guard.clone();
             let target_url = webhook.target_url.clone();
             let secret = webhook.secret.clone();
             let event_name = event_name.to_string();
@@ -71,8 +68,14 @@ impl WebhookDispatcher {
                     }
                 };
 
-                let result = client
-                    .post(&target_url)
+                let request = match guard.post(&target_url) {
+                    Ok(request) => request,
+                    Err(e) => {
+                        tracing::warn!("webhook delivery to {target_url} for event {event_name} refused: {e}");
+                        return;
+                    }
+                };
+                let result = request
                     .header("Content-Type", "application/json")
                     .header("X-Genome-Event", &event_name)
                     .header(
@@ -97,7 +100,7 @@ impl WebhookDispatcher {
                     }
                     Err(e) => {
                         tracing::warn!(
-                            "webhook delivery to {target_url} for event {event_name} failed: {e}"
+                            "webhook delivery to {target_url} for event {event_name} failed: {e:?}"
                         );
                     }
                 }

@@ -76,7 +76,7 @@ async fn fixture(api_port: u16) -> Fixture {
         jwt_secret: JWT_SECRET.to_string(),
         actions_executor: Arc::new(actions::Executor::new(root.join("artifacts")).unwrap()),
         workspace_manager: Arc::new(dev_env::WorkspaceManager::connect_local().unwrap()),
-        webhook_dispatcher: Arc::new(webhooks::WebhookDispatcher::new(db)),
+        webhook_dispatcher: Arc::new(webhooks::WebhookDispatcher::new(db, webhooks::NetGuard::new(false))),
     };
     let config = Config {
         data_dir: String::new(),
@@ -92,6 +92,7 @@ async fn fixture(api_port: u16) -> Fixture {
         frontend_url: String::new(),
         packages_root_path: root.join("packages").to_string_lossy().to_string(),
         admin_bootstrap_token: None,
+        allow_private_network_targets: false,
     };
     let schema = graphql_api::build_schema(app_ctx.clone());
     Fixture { state: ServerState { schema, app_ctx, config }, _tmp: tmp }
@@ -236,4 +237,69 @@ async fn package_path_stays_in_owner_directory() {
     assert_eq!(status(upload("../../evil", "1.0").await), StatusCode::BAD_REQUEST);
     assert_eq!(status(upload("lib", "../../1.0").await), StatusCode::BAD_REQUEST);
     assert_eq!(status(upload("lib", "1.0.0+build").await), StatusCode::CREATED);
+}
+
+#[tokio::test]
+async fn workspace_proxy_is_reserved_to_its_owner() {
+    let f = fixture(24150).await;
+    let app = &f.state.app_ctx;
+    let alice = authenticate(app, &headers("token alice-pat")).await.unwrap();
+    let id = Uuid::new_v4().to_string();
+    app.db
+        .execute(
+            "INSERT INTO dev_workspaces (id, owner_id, name, image, status, created_at) VALUES (?1, ?2, 'w', 'i', 'running', ?3)",
+            params!(id.clone(), alice.sub.to_string(), chrono::Utc::now().to_rfc3339()),
+        )
+        .await
+        .unwrap();
+    let request = |authorization: &str| {
+        let mut req = Request::new(axum::body::Body::empty());
+        *req.headers_mut() = headers(authorization);
+        req
+    };
+    // Port par défaut et port nommé.
+    for (authorization, expected) in [
+        ("", StatusCode::UNAUTHORIZED),
+        ("token mallory-pat", StatusCode::NOT_FOUND),
+        // La propriétaire passe le contrôle : l'erreur vient de l'espace, qui n'a pas de conteneur.
+        ("token alice-pat", StatusCode::BAD_REQUEST),
+    ] {
+        let path = AxumPath((id.clone(), "x".to_string()));
+        let default = workspace_proxy_handler(State(f.state.clone()), path, request(authorization)).await;
+        assert_eq!(status(default), expected, "{authorization}");
+        let path = AxumPath((id.clone(), "http".to_string(), "x".to_string()));
+        let named = workspace_proxy_named_handler(State(f.state.clone()), path, request(authorization)).await;
+        assert_eq!(status(named), expected, "{authorization}");
+    }
+}
+
+#[tokio::test]
+async fn bootstrap_token_never_joins_a_squatted_admin_account() {
+    let f = fixture(24160).await;
+    let app = &f.state.app_ctx;
+    let squatter = Uuid::new_v4();
+    app.db
+        .execute(
+            "INSERT INTO users (id, username, email, password_hash, is_admin, created_at) VALUES (?1, 'admin', 'm@example.com', 'x', 0, ?2)",
+            params!(squatter.to_string(), chrono::Utc::now().to_rfc3339()),
+        )
+        .await
+        .unwrap();
+    // État laissé par une version précédente : le jeton appartient déjà au compte usurpé.
+    app.db
+        .execute(
+            "INSERT INTO access_tokens (id, user_id, token_hash, name, scopes) VALUES (?1, ?2, ?3, 't', '[]')",
+            params!(Uuid::new_v4().to_string(), squatter.to_string(), auth::hash_token("boot")),
+        )
+        .await
+        .unwrap();
+
+    bootstrap_admin_token(&app.db, "boot").await.unwrap();
+    let owner = authenticate(app, &headers("token boot")).await.unwrap();
+    assert!(owner.is_admin);
+    assert_ne!(owner.sub, squatter);
+
+    // Un redémarrage ne crée pas un second compte.
+    bootstrap_admin_token(&app.db, "boot").await.unwrap();
+    assert_eq!(authenticate(app, &headers("token boot")).await.unwrap().sub, owner.sub);
 }

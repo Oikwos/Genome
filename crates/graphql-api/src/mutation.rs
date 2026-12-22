@@ -279,7 +279,7 @@ pub(crate) async fn repo_permission(
 }
 
 /// Errors with "forbidden" unless the user has at least `min` permission on the repository.
-async fn require_perm(
+pub(crate) async fn require_perm(
     app: &AppContext,
     repo: &entity::repository::Model,
     user_id: Uuid,
@@ -311,7 +311,7 @@ async fn require_org_admin(app: &AppContext, org_id: Uuid, user_id: Uuid) -> asy
     Ok(())
 }
 
-async fn find_repo(app: &AppContext, repo_id: Uuid) -> async_graphql::Result<entity::repository::Model> {
+pub(crate) async fn find_repo(app: &AppContext, repo_id: Uuid) -> async_graphql::Result<entity::repository::Model> {
     app.db
         .query_as::<entity::repository::Model, _>(
             "SELECT * FROM repositories WHERE id = ?1",
@@ -400,7 +400,7 @@ impl MutationRoot {
             created_at,
             deactivated_at: None,
         };
-        Ok(UserObject::from(user))
+        Ok(UserObject::own(user))
     }
 
     /// Register an SSH public key for the current user, enabling
@@ -496,7 +496,7 @@ impl MutationRoot {
 
         Ok(AuthPayload {
             token,
-            user: UserObject::from(user),
+            user: UserObject::own(user),
         })
     }
 
