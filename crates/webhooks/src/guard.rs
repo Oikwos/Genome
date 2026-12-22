@@ -119,8 +119,12 @@ fn is_public(ip: IpAddr) -> bool {
                 || (a == 198 && (b == 18 || b == 19 || (b == 51 && c == 100)))
                 || (a == 203 && b == 0 && c == 113))
         }
-        // Seul 2000::/3 est routable : écarte ::1, fe80::/10, fc00::/7, les IPv4 mappées et NAT64 (64:ff9b::/96).
+        // Seul 2000::/3 est routable : écarte ::1, fe80::/10, fc00::/7 et les IPv4 mappées.
         IpAddr::V6(ip) => {
+            // NAT64 (réseau IPv6 seul avec DNS64) : c'est l'IPv4 contenue qui est jointe.
+            if let [0x64, 0xff9b, 0, 0, 0, 0, hi, lo] = ip.segments() {
+                return is_public(IpAddr::V4((u32::from(hi) << 16 | u32::from(lo)).into()));
+            }
             let [a, b, ..] = ip.segments();
             (0x2000..0x4000).contains(&a)
                 && !(a == 0x2001 && (b < 0x200 || b == 0xdb8)) // Teredo et usages spéciaux, documentation
@@ -139,12 +143,12 @@ mod tests {
         for ip in [
             "0.0.0.0", "10.1.2.3", "100.64.0.1", "127.0.0.1", "169.254.169.254", "172.16.0.1", "172.31.255.255",
             "192.168.1.1", "198.18.0.1", "224.0.0.1", "255.255.255.255", "::", "::1", "fe80::1", "fc00::1",
-            "fd00:ec2::254", "ff02::1", "::ffff:10.0.0.1", "::ffff:8.8.8.8", "64:ff9b::a00:1", "2002:a00:1::",
+            "fd00:ec2::254", "ff02::1", "::ffff:10.0.0.1", "::ffff:8.8.8.8", "64:ff9b::a00:1", "64:ff9b::7f00:1", "64:ff9b:1::808:808", "2002:a00:1::",
             "2001:db8::1",
         ] {
             assert!(!is_public(ip.parse().unwrap()), "{ip}");
         }
-        for ip in ["1.1.1.1", "100.128.0.1", "172.32.0.1", "192.0.66.1", "2606:4700::1111", "2a01:4f8::1", "2001:41d0::1"] {
+        for ip in ["1.1.1.1", "100.128.0.1", "172.32.0.1", "192.0.66.1", "2606:4700::1111", "2a01:4f8::1", "2001:41d0::1", "64:ff9b::808:808"] {
             assert!(is_public(ip.parse().unwrap()), "{ip}");
         }
     }

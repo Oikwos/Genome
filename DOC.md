@@ -1139,7 +1139,8 @@ delivery as genuinely from your Genome instance. Delivery failures are
 logged and never fail the triggering mutation.
 
 Redirects are not followed, and targets resolving only to private, loopback,
-link-local, CGNAT, NAT64 or other non-public addresses are refused. The same
+link-local, CGNAT or other non-public addresses are refused (for NAT64, the
+embedded IPv4 address is checked). The same
 rule applies to `setRepoMirror` remotes, so give a mirror's final URL. Set
 `ALLOW_PRIVATE_NETWORK_TARGETS=true` to reach your own private network.
 
