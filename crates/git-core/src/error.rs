@@ -6,6 +6,10 @@ pub enum GitCoreError {
     #[error("invalid slug '{0}': must be a simple name (alphanumeric, '-', '_', '.') with no path traversal")]
     InvalidSlug(String),
 
+    /// Sans l'URL refusée : elle peut contenir des identifiants.
+    #[error("invalid mirror URL: expected https://, http://, ssh:// or user@host:path")]
+    InvalidMirrorUrl,
+
     #[error("repository not found at {0}")]
     RepoNotFound(PathBuf),
 

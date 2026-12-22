@@ -206,6 +206,26 @@ fn validate_name_slug(name: &str) -> async_graphql::Result<()> {
         .map_err(|_| async_graphql::Error::new(format!("invalid name: '{name}'")))
 }
 
+/// Utilisateurs et organisations partagent le même espace de noms : dossier des dépôts sur disque et
+/// première partie des URL. Un homonyme donnerait accès aux dépôts de l'autre.
+async fn require_free_login(app: &AppContext, login: &str) -> async_graphql::Result<()> {
+    let user = app
+        .db
+        .query_as::<entity::user::Model, _>("SELECT * FROM users WHERE username = ?1", params!(login.to_string()))
+        .await?;
+    let org = app
+        .db
+        .query_as::<entity::organization::Model, _>(
+            "SELECT * FROM organizations WHERE name = ?1",
+            params!(login.to_string()),
+        )
+        .await?;
+    if !user.is_empty() || !org.is_empty() {
+        return Err(async_graphql::Error::new("name already taken"));
+    }
+    Ok(())
+}
+
 fn require_user<'a>(req: &'a RequestContext) -> async_graphql::Result<&'a Claims> {
     req.user
         .as_ref()
@@ -213,7 +233,7 @@ fn require_user<'a>(req: &'a RequestContext) -> async_graphql::Result<&'a Claims
 }
 
 /// Determine the effective permission the given user has on a repository.
-async fn repo_permission(
+pub(crate) async fn repo_permission(
     app: &AppContext,
     repo: &entity::repository::Model,
     user_id: Uuid,
@@ -356,6 +376,7 @@ impl MutationRoot {
         validate_password(&password)?;
 
         let app = ctx.data::<AppContext>()?;
+        require_free_login(app, &username).await?;
         let password_hash = auth::hash_password(&password)
             .map_err(|e| async_graphql::Error::new(e.to_string()))?;
 
@@ -1248,14 +1269,25 @@ impl MutationRoot {
         });
         if let Some(rule) = matching_rule {
             if rule.require_reviews_count > 0 {
-                let approved_count = app
+                // Une personne compte une fois, l'auteur ne s'approuve pas lui-même, et l'avis d'un simple
+                // lecteur (tout le monde, sur un dépôt public) ne vaut pas approbation.
+                let reviewers: std::collections::HashSet<Uuid> = app
                     .db
                     .query_as::<entity::pr_review::Model, _>(
                         "SELECT * FROM pr_reviews WHERE pr_id = ?1 AND state = ?2",
                         params!(pr.id.to_string(), entity::pr_review::state::APPROVED),
                     )
                     .await?
-                    .len() as i32;
+                    .into_iter()
+                    .map(|r| r.reviewer_id)
+                    .filter(|id| *id != pr.author_id)
+                    .collect();
+                let mut approved_count = 0;
+                for reviewer in reviewers {
+                    if repo_permission(app, &repo, reviewer).await? >= Some(Permission::Write) {
+                        approved_count += 1;
+                    }
+                }
                 if approved_count < rule.require_reviews_count {
                     return Err(async_graphql::Error::new(format!(
                         "branch protection: '{}' requires {} approved review(s), but only {} found",
@@ -1644,6 +1676,7 @@ impl MutationRoot {
         let app = ctx.data::<AppContext>()?;
         let req = ctx.data::<RequestContext>()?;
         let claims = require_user(req)?;
+        require_free_login(app, &name).await?;
 
         let id = Uuid::new_v4();
         let created_at = Utc::now();
@@ -1969,7 +2002,7 @@ impl MutationRoot {
                 "job": job,
                 "repo_archive_b64": "",
                 "env_extra": serde_json::Map::<String, serde_json::Value>::new(),
-                "secrets": secrets,
+                // Pas les secrets : ligne d'historique, ils y resteraient en clair en base.
             })
             .to_string();
             let res = app
@@ -2090,6 +2123,7 @@ impl MutationRoot {
 
         let repo_clone_url = if let Some(rid) = repo_id {
             let repo = find_repo(app, rid).await?;
+            require_perm(app, &repo, claims.sub, Permission::Read).await?;
             let owner_login = resolve_owner_login(&app.db, &repo.owner_type, repo.owner_id)
                 .await
                 .unwrap_or_default();
@@ -2800,6 +2834,12 @@ impl MutationRoot {
 
         let repo = find_repo(app, repo_id).await?;
         require_perm(app, &repo, claims.sub, Permission::Admin).await?;
+
+        let transport = git_core::parse_mirror_url(&remote_url).map_err(|e| async_graphql::Error::new(e.to_string()))?;
+        // En SSH, git utilise la clé du serveur : un utilisateur copierait des dépôts auxquels elle seule a accès.
+        if transport == git_core::MirrorTransport::Ssh && !claims.is_admin {
+            return Err(async_graphql::Error::new("SSH mirrors are restricted to site admins"));
+        }
 
         let sync_interval_minutes = sync_interval_minutes.unwrap_or(60);
 

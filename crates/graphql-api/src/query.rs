@@ -3,6 +3,7 @@ use hiqlite::params;
 use uuid::Uuid;
 
 use crate::context::{AppContext, RequestContext};
+use crate::mutation::repo_permission;
 use crate::types::{
     AccessTokenObject, ActivityEventObject, CodeSearchResultObject, DevWorkspaceObject, IssueObject,
     NotificationObject, OrganizationObject, PackageObject, RepositoryObject, SearchResults,
@@ -196,6 +197,19 @@ impl QueryRoot {
             .await?
             .into_iter()
             .next();
+
+        // Un dépôt privé inaccessible répond comme un dépôt absent. C'est le seul point d'entrée direct vers
+        // `RepositoryObject`, dont les champs (fichiers, commits, tickets…) ne revérifient rien.
+        let repo = match repo {
+            Some(r) if r.is_private => {
+                let user = ctx.data::<RequestContext>()?.user.as_ref();
+                match user {
+                    Some(u) if repo_permission(app, &r, u.sub).await?.is_some() => Some(r),
+                    _ => None,
+                }
+            }
+            other => other,
+        };
 
         match repo {
             Some(r) => Ok(Some(RepositoryObject::from_model(&app.db, r).await)),

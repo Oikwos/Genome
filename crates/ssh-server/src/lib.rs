@@ -261,7 +261,7 @@ impl Handler for GitSshHandler {
             .into_iter()
             .next();
 
-        let Some(user_row) = user_row else {
+        let Some(user_row) = user_row.filter(|u| u.deactivated_at.is_none()) else {
             return Ok(Auth::reject());
         };
 

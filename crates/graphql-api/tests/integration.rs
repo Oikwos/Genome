@@ -493,3 +493,119 @@ async fn create_issue_on_private_repo_by_unrelated_user_is_forbidden() {
         "an unrelated user should be forbidden from creating an issue on a private repo"
     );
 }
+
+/// Un dépôt privé est invisible pour un anonyme et pour un tiers, et lisible par son propriétaire. Un tiers ne
+/// peut pas non plus le faire cloner dans son espace de développement.
+#[tokio::test]
+async fn private_repository_is_hidden_from_strangers() {
+    let (schema, app, _tmp) = test_schema().await;
+    let owner = register_user(&schema, &app, "alice", "alice@example.com").await;
+    let outsider = register_user(&schema, &app, "mallory", "mallory@example.com").await;
+
+    let create = r#"mutation { createRepository(name: "priv", isPrivate: true) { id } }"#;
+    let resp = exec_as(&schema, create, claims_for(&owner)).await;
+    assert_no_errors(&resp);
+    let repo_id = data_json(resp)["createRepository"]["id"].as_str().unwrap().to_string();
+
+    let query = r#"{ repository(owner: "alice", name: "priv") { name } }"#;
+    for resp in [exec(&schema, query).await, exec_as(&schema, query, claims_for(&outsider)).await] {
+        assert_no_errors(&resp);
+        assert!(data_json(resp)["repository"].is_null());
+    }
+    let resp = exec_as(&schema, query, claims_for(&owner)).await;
+    assert_eq!(data_json(resp)["repository"]["name"], json!("priv"));
+
+    let workspace = format!(r#"mutation {{ createDevWorkspace(name: "w", repoId: "{repo_id}") {{ id }} }}"#);
+    let resp = exec_as(&schema, &workspace, claims_for(&outsider)).await;
+    assert_eq!(resp.errors[0].message, "forbidden");
+}
+
+/// Miroirs : pas de chemin local (il lirait les dépôts des autres), et la clé SSH du serveur est réservée aux
+/// administrateurs du site.
+#[tokio::test]
+async fn mirror_url_is_restricted() {
+    let (schema, app, _tmp) = test_schema().await;
+    let user = register_user(&schema, &app, "alice", "alice@example.com").await;
+    let resp = exec_as(
+        &schema,
+        r#"mutation { createRepository(name: "copy", isPrivate: true) { id } }"#,
+        claims_for(&user),
+    )
+    .await;
+    let repo_id = data_json(resp)["createRepository"]["id"].as_str().unwrap().to_string();
+    let mutation = |url: &str| format!(r#"mutation {{ setRepoMirror(repoId: "{repo_id}", remoteUrl: "{url}") }}"#);
+
+    for url in ["/data/repos/bob/secret.git", "file:///data/repos/bob/secret.git", "git@github.com:org/secret.git"] {
+        let resp = exec_as(&schema, &mutation(url), claims_for(&user)).await;
+        assert!(!resp.errors.is_empty(), "{url} aurait dû être refusée");
+    }
+    let resp = exec_as(&schema, &mutation("https://github.com/org/public.git"), claims_for(&user)).await;
+    assert_no_errors(&resp);
+    let mut admin = claims_for(&user);
+    admin.is_admin = true;
+    let resp = exec_as(&schema, &mutation("git@github.com:org/secret.git"), admin).await;
+    assert_no_errors(&resp);
+}
+
+/// Un utilisateur et une organisation ne peuvent pas porter le même nom.
+#[tokio::test]
+async fn user_and_organization_names_do_not_collide() {
+    let (schema, app, _tmp) = test_schema().await;
+    let alice = register_user(&schema, &app, "alice", "alice@example.com").await;
+    let create_org = |name: &str| format!(r#"mutation {{ createOrganization(name: "{name}") {{ id }} }}"#);
+
+    let resp = exec_as(&schema, &create_org("alice"), claims_for(&alice)).await;
+    assert!(!resp.errors.is_empty());
+    assert_no_errors(&exec_as(&schema, &create_org("acme"), claims_for(&alice)).await);
+    let resp = exec(
+        &schema,
+        r#"mutation { register(username: "acme", email: "x@example.com", password: "hunter2222") { id } }"#,
+    )
+    .await;
+    assert!(!resp.errors.is_empty());
+}
+
+/// Seuls comptent les avis favorables de personnes ayant le droit d'écriture, hors auteur, une fois chacune.
+#[tokio::test]
+async fn required_reviews_ignore_author_and_readers() {
+    let (schema, app, _tmp) = test_schema().await;
+    let owner = register_user(&schema, &app, "alice", "alice@example.com").await;
+    let reader = register_user(&schema, &app, "mallory", "mallory@example.com").await;
+    let writer = register_user(&schema, &app, "bobby", "bobby@example.com").await;
+
+    let create = r#"mutation { createRepository(name: "pub", isPrivate: false) { id } }"#;
+    let resp = exec_as(&schema, create, claims_for(&owner)).await;
+    let repo_id = data_json(resp)["createRepository"]["id"].as_str().unwrap().to_string();
+    let pr_id = Uuid::new_v4().to_string();
+    let now = chrono::Utc::now().to_rfc3339();
+    app.db
+        .execute(
+            "INSERT INTO pull_requests (id, repo_id, number, title, author_id, source_branch, target_branch, state, created_at) \
+             VALUES (?1, ?2, 1, 't', ?3, 'dev', 'main', 'open', ?4)",
+            hiqlite::params!(pr_id.clone(), repo_id.clone(), owner.id.to_string(), now),
+        )
+        .await
+        .unwrap();
+    let rule = format!(
+        r#"mutation {{ createBranchProtectionRule(repoId: "{repo_id}", branchPattern: "main", requireReviewsCount: 1) {{ id }} }}"#
+    );
+    assert_no_errors(&exec_as(&schema, &rule, claims_for(&owner)).await);
+
+    let approve = format!(r#"mutation {{ submitPullRequestReview(prId: "{pr_id}", state: "approved") {{ id }} }}"#);
+    let merge = format!(r#"mutation {{ mergePullRequest(prId: "{pr_id}") {{ id }} }}"#);
+    for user in [&owner, &reader, &reader] {
+        assert_no_errors(&exec_as(&schema, &approve, claims_for(user)).await);
+    }
+    let resp = exec_as(&schema, &merge, claims_for(&owner)).await;
+    assert!(resp.errors[0].message.contains("only 0 found"), "{:?}", resp.errors);
+
+    let add = format!(
+        r#"mutation {{ addCollaborator(repoId: "{repo_id}", username: "{}", permission: "write") }}"#,
+        writer.username
+    );
+    assert_no_errors(&exec_as(&schema, &add, claims_for(&owner)).await);
+    assert_no_errors(&exec_as(&schema, &approve, claims_for(&writer)).await);
+    // La protection est satisfaite : l'erreur restante vient de git (dépôt vide, branches absentes).
+    let resp = exec_as(&schema, &merge, claims_for(&owner)).await;
+    assert!(!resp.errors[0].message.contains("branch protection"), "{:?}", resp.errors);
+}

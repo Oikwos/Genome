@@ -36,9 +36,34 @@ pub async fn extract_user_from_headers(
     None
 }
 
+/// Mot de passe d'un en-tête `Authorization: Basic` (le nom d'utilisateur est ignoré). Les clients git ne
+/// savent envoyer que ce schéma ; le mot de passe attendu est un jeton d'accès personnel.
+///
+/// Volontairement séparé de [`extract_user_from_headers`] : un navigateur renvoie de lui-même les
+/// identifiants Basic, ils ne doivent donc pas ouvrir l'API GraphQL.
+pub fn basic_password(headers: &HeaderMap) -> Option<String> {
+    use base64::Engine;
+    let value = headers.get(http::header::AUTHORIZATION)?.to_str().ok()?;
+    let encoded = value.strip_prefix("Basic ")?;
+    let decoded = base64::engine::general_purpose::STANDARD.decode(encoded.trim()).ok()?;
+    let (_, password) = std::str::from_utf8(&decoded).ok()?.split_once(':')?;
+    Some(password.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn basic_password_keeps_everything_after_first_colon() {
+        let mut headers = HeaderMap::new();
+        assert_eq!(basic_password(&headers), None);
+        headers.insert(AUTHORIZATION, "Basic Z2l0OmE6Yg==".parse().unwrap()); // git:a:b
+        assert_eq!(basic_password(&headers).as_deref(), Some("a:b"));
+        headers.insert(AUTHORIZATION, "Basic ???".parse().unwrap());
+        assert_eq!(basic_password(&headers), None);
+    }
+
     use crate::jwt::{create_jwt, ClaimsInput};
     use http::header::AUTHORIZATION;
     use uuid::Uuid;

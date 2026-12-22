@@ -1,5 +1,7 @@
 mod config;
 mod error;
+#[cfg(test)]
+mod tests;
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -83,6 +85,76 @@ impl DbTokenLookup {
             iat: 0,
         })
     }
+}
+
+/// Utilisateur authentifié de la requête, relu en base : un JWT reste valable sept jours, un compte désactivé
+/// ou privé de ses droits d'administration entre-temps ne doit pas garder son accès.
+async fn authenticate(app_ctx: &AppContext, headers: &HeaderMap) -> Option<auth::Claims> {
+    let lookup = DbTokenLookup { db: app_ctx.db.clone() };
+    let claims = auth::extract_user_from_headers(headers, &app_ctx.jwt_secret, Some(&lookup)).await?;
+    lookup.claims_for_user(claims.sub).await
+}
+
+/// Comme [`authenticate`], réservé aux administrateurs du site.
+async fn authenticate_admin(app_ctx: &AppContext, headers: &HeaderMap) -> ServerResult<auth::Claims> {
+    authenticate(app_ctx, headers)
+        .await
+        .filter(|claims| claims.is_admin)
+        .ok_or(ServerError::Unauthorized)
+}
+
+/// Dépôt visé par une requête git, une fois l'accès vérifié.
+struct GitTarget {
+    path: std::path::PathBuf,
+    repo: entity::repository::Model,
+    is_wiki: bool,
+}
+
+/// Vérifie qu'une requête git a au moins le droit `required` sur `{owner}/{repo}`. Accepte les schémas de
+/// l'API, et Basic avec un jeton d'accès en mot de passe pour les clients git. Le wiki d'un dépôt suit les
+/// droits de ce dépôt.
+async fn authorize_git(
+    app_ctx: &AppContext,
+    headers: &HeaderMap,
+    owner: &str,
+    repo: &str,
+    required: auth::Permission,
+) -> ServerResult<GitTarget> {
+    let name = strip_git_suffix(repo);
+    let path = app_ctx.repo_manager.repo_path(owner, name)?;
+
+    let mut user = authenticate(app_ctx, headers).await;
+    if user.is_none() {
+        if let Some(token) = auth::basic_password(headers) {
+            let lookup = DbTokenLookup { db: app_ctx.db.clone() };
+            user = auth::TokenLookup::lookup(&lookup, &auth::hash_token(&token)).await;
+        }
+    }
+
+    let db = &app_ctx.db;
+    let mut is_wiki = false;
+    let mut found = ssh_server::permission::find_repo(db, owner, name).await.map_err(internal)?;
+    if found.is_none() {
+        if let Some(parent) = name.strip_suffix(".wiki") {
+            is_wiki = true;
+            found = ssh_server::permission::find_repo(db, owner, parent).await.map_err(internal)?;
+        }
+    }
+
+    if let Some(repo) = found {
+        if repo_permission(db, &repo, user.as_ref().map(|u| u.sub)).await? >= Some(required) {
+            return Ok(GitTarget { path, repo, is_wiki });
+        }
+    }
+    // Même réponse pour un dépôt absent et un dépôt interdit : son existence n'est pas révélée.
+    Err(match user {
+        None => ServerError::Unauthorized,
+        Some(_) => ServerError::NotFound("repository not found or access denied".to_string()),
+    })
+}
+
+fn internal(e: impl Into<anyhow::Error>) -> ServerError {
+    ServerError::Internal(e.into())
 }
 
 #[tokio::main]
@@ -307,8 +379,7 @@ async fn graphql_post_handler(
     headers: HeaderMap,
     axum::Json(gql_request): axum::Json<async_graphql::Request>,
 ) -> axum::Json<async_graphql::Response> {
-    let user =
-        auth::extract_user_from_headers(&headers, &state.app_ctx.jwt_secret, Some(&DbTokenLookup { db: state.app_ctx.db.clone() })).await;
+    let user = authenticate(&state.app_ctx, &headers).await;
     let request_ctx = graphql_api::RequestContext { user };
     let request = gql_request.data(request_ctx);
     let response = state.schema.execute(request).await;
@@ -323,20 +394,21 @@ async fn info_refs_handler(
     State(state): State<ServerState>,
     AxumPath((owner, repo)): AxumPath<(String, String)>,
     Query(params): Query<HashMap<String, String>>,
+    headers: HeaderMap,
 ) -> ServerResult<Response> {
-    let repo_name = strip_git_suffix(&repo);
     let service_param = params
         .get("service")
         .ok_or_else(|| ServerError::BadRequest("missing service query parameter".to_string()))?;
     let service = git_core::GitService::parse(service_param)
         .map_err(|e| ServerError::BadRequest(e.to_string()))?;
 
-    let repo_path = state
-        .app_ctx
-        .repo_manager
-        .repo_path(&owner, repo_name)?;
+    let required = match service {
+        git_core::GitService::UploadPack => auth::Permission::Read,
+        git_core::GitService::ReceivePack => auth::Permission::Write,
+    };
+    let target = authorize_git(&state.app_ctx, &headers, &owner, &repo, required).await?;
 
-    let body = git_core::handle_info_refs(&repo_path, service)
+    let body = git_core::handle_info_refs(&target.path, service)
         .await
         .map_err(ServerError::Git)?;
 
@@ -352,16 +424,13 @@ async fn info_refs_handler(
 async fn upload_pack_handler(
     State(state): State<ServerState>,
     AxumPath((owner, repo)): AxumPath<(String, String)>,
+    headers: HeaderMap,
     body: Bytes,
 ) -> ServerResult<Response> {
-    let repo_name = strip_git_suffix(&repo);
-    let repo_path = state
-        .app_ctx
-        .repo_manager
-        .repo_path(&owner, repo_name)?;
+    let target = authorize_git(&state.app_ctx, &headers, &owner, &repo, auth::Permission::Read).await?;
 
     let result =
-        git_core::handle_service_rpc(&repo_path, git_core::GitService::UploadPack, body)
+        git_core::handle_service_rpc(&target.path, git_core::GitService::UploadPack, body)
             .await
             .map_err(ServerError::Git)?;
 
@@ -378,13 +447,11 @@ async fn upload_pack_handler(
 async fn receive_pack_handler(
     State(state): State<ServerState>,
     AxumPath((owner, repo)): AxumPath<(String, String)>,
+    headers: HeaderMap,
     body: Bytes,
 ) -> ServerResult<Response> {
-    let repo_name = strip_git_suffix(&repo).to_string();
-    let repo_path = state
-        .app_ctx
-        .repo_manager
-        .repo_path(&owner, &repo_name)?;
+    let GitTarget { path: repo_path, repo: repo_row, is_wiki } =
+        authorize_git(&state.app_ctx, &headers, &owner, &repo, auth::Permission::Write).await?;
 
     let before = git_core::diff_refs(&repo_path).unwrap_or_default();
 
@@ -396,10 +463,11 @@ async fn receive_pack_handler(
     let after = git_core::diff_refs(&repo_path).unwrap_or_default();
     let changes = git_core::compute_ref_changes(&before, &after);
 
-    if !changes.is_empty() {
+    // Ni workflow ni index de recherche pour un wiki : ce sont ceux du dépôt, pas de ses pages.
+    if !changes.is_empty() && !is_wiki {
         let app_ctx = state.app_ctx.clone();
         let owner_clone = owner.clone();
-        let repo_clone = repo_name.clone();
+        let repo_clone = repo_row.clone();
         let changes_clone = changes.clone();
         tokio::spawn(async move {
             if let Err(e) =
@@ -410,11 +478,9 @@ async fn receive_pack_handler(
         });
 
         let app_ctx = state.app_ctx.clone();
-        let owner_clone = owner.clone();
-        let repo_clone = repo_name.clone();
         tokio::spawn(async move {
             if let Err(e) =
-                index_repo_code_on_push(app_ctx, owner_clone, repo_clone, changes).await
+                index_repo_code_on_push(app_ctx, owner, repo_row, changes).await
             {
                 tracing::warn!("post-push code-search indexing failed: {e}");
             }
@@ -441,7 +507,7 @@ async fn receive_pack_handler(
 async fn index_repo_code_on_push(
     app_ctx: AppContext,
     owner: String,
-    repo: String,
+    repo_row: entity::repository::Model,
     changes: Vec<(String, String, String)>,
 ) -> anyhow::Result<()> {
     const ZERO_SHA: &str = "0000000000000000000000000000000000000000";
@@ -450,19 +516,6 @@ async fn index_repo_code_on_push(
     // index rather than an expensive or garbage one.
     const MAX_FILES: usize = 2000;
     const MAX_FILE_BYTES: usize = 256 * 1024;
-
-    let repo_row = app_ctx
-        .db
-        .query_as::<entity::repository::Model, _>(
-            "SELECT * FROM repositories WHERE name = ?1",
-            params!(repo.clone()),
-        )
-        .await?
-        .into_iter()
-        .next();
-    let Some(repo_row) = repo_row else {
-        return Ok(());
-    };
 
     let default_ref = format!("refs/heads/{}", repo_row.default_branch);
     let Some((_, _, new_sha)) = changes.iter().find(|(r, _, _)| *r == default_ref) else {
@@ -483,7 +536,7 @@ async fn index_repo_code_on_push(
     let blobs =
         app_ctx
             .repo_manager
-            .list_text_blobs_at_ref(&owner, &repo, new_sha, MAX_FILES, MAX_FILE_BYTES)?;
+            .list_text_blobs_at_ref(&owner, &repo_row.name, new_sha, MAX_FILES, MAX_FILE_BYTES)?;
 
     app_ctx
         .db
@@ -514,25 +567,11 @@ async fn index_repo_code_on_push(
 async fn process_push_workflows(
     app_ctx: AppContext,
     owner: String,
-    repo: String,
+    repo_row: entity::repository::Model,
     changes: Vec<(String, String, String)>,
 ) -> anyhow::Result<()> {
     const ZERO_SHA: &str = "0000000000000000000000000000000000000000";
-
-    let repo_row = app_ctx
-        .db
-        .query_as::<entity::repository::Model, _>(
-            "SELECT * FROM repositories WHERE name = ?1",
-            params!(repo.clone()),
-        )
-        .await?
-        .into_iter()
-        .next();
-
-    let Some(repo_row) = repo_row else {
-        tracing::warn!("no repository row found for {owner}/{repo}; skipping workflow trigger");
-        return Ok(());
-    };
+    let repo = repo_row.name.clone();
 
     let secrets = load_repo_secrets(&app_ctx, repo_row.id).await.unwrap_or_default();
 
@@ -673,7 +712,7 @@ async fn process_push_workflows(
                     "job": job,
                     "repo_archive_b64": base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &archive),
                     "env_extra": env_extra,
-                    "secrets": secrets,
+                    // Pas les secrets : ligne d'historique, ils y resteraient en clair en base.
                 })
                 .to_string();
                 let runner_job_res = app_ctx
@@ -758,6 +797,13 @@ async fn process_push_workflows(
 
     Ok(())
 }
+
+/// Le nom d'un dépôt n'est unique que chez son propriétaire : le chercher seul donnerait les règles d'un
+/// homonyme.
+const REPO_BY_OWNER_AND_NAME: &str = "SELECT r.* FROM repositories r \
+    LEFT JOIN users u ON r.owner_type = 'user' AND u.id = r.owner_id \
+    LEFT JOIN organizations o ON r.owner_type = 'organization' AND o.id = r.owner_id \
+    WHERE COALESCE(u.username, o.name) = ?1 AND r.name = ?2";
 
 /// The `check-push-protection` CLI subcommand, invoked by the
 /// `hooks/pre-receive` script written into every bare repo by
@@ -851,8 +897,8 @@ async fn run_check_push_protection(args: &[String]) -> anyhow::Result<i32> {
     // `entity::repository::Model`/`entity::branch_protection_rule::Model`.
     let repo_row = db
         .query_map::<entity::repository::Model, _>(
-            "SELECT * FROM repositories WHERE name = ?1",
-            params!(name.clone()),
+            REPO_BY_OWNER_AND_NAME,
+            params!(owner.clone(), name.clone()),
         )
         .await?
         .into_iter()
@@ -887,8 +933,8 @@ async fn run_check_push_protection(args: &[String]) -> anyhow::Result<i32> {
 
     let mut rejected = false;
     for (old_sha, new_sha, ref_name) in updates {
-        if old_sha == ZERO_SHA || new_sha == ZERO_SHA {
-            // Branch creation or deletion: not a force-push.
+        if old_sha == ZERO_SHA {
+            // Branch creation: not a force-push.
             continue;
         }
         let Some(branch) = ref_name.strip_prefix("refs/heads/") else {
@@ -901,6 +947,12 @@ async fn run_check_push_protection(args: &[String]) -> anyhow::Result<i32> {
             continue;
         };
         if !rule.block_force_push {
+            continue;
+        }
+        if new_sha == ZERO_SHA {
+            // Supprimer puis recréer la branche reviendrait à un push forcé.
+            eprintln!("remote: REJECTED {ref_name}: protected branch '{branch}' cannot be deleted");
+            rejected = true;
             continue;
         }
 
@@ -930,8 +982,8 @@ async fn run_check_push_protection(args: &[String]) -> anyhow::Result<i32> {
 
 /// `POST /runner/claim` -- called by a standalone `runner` binary. Auth uses
 /// the same bearer-token/PAT validation as every other authenticated route
-/// (`auth::extract_user_from_headers` + `DbTokenLookup` against
-/// `access_tokens`); any valid, non-expired token may claim jobs.
+/// (see `authenticate`), restricted to site admins: a job carries the code
+/// and secrets of any repository.
 ///
 /// Hiqlite (rusqlite-based) support for `UPDATE ... RETURNING` was not
 /// confirmed available in this codebase (no existing call site uses it), so
@@ -943,16 +995,7 @@ async fn runner_claim_handler(
     State(state): State<ServerState>,
     headers: HeaderMap,
 ) -> ServerResult<Response> {
-    let claims = auth::extract_user_from_headers(
-        &headers,
-        &state.app_ctx.jwt_secret,
-        Some(&DbTokenLookup {
-            db: state.app_ctx.db.clone(),
-        }),
-    )
-    .await
-    .ok_or(ServerError::Unauthorized)?;
-    let _ = claims;
+    authenticate_admin(&state.app_ctx, &headers).await?;
 
     let claim_tag = Uuid::new_v4().to_string();
     let now = chrono::Utc::now().to_rfc3339();
@@ -1032,15 +1075,7 @@ async fn runner_complete_handler(
     AxumPath(id): AxumPath<String>,
     axum::Json(body): axum::Json<RunnerCompleteRequest>,
 ) -> ServerResult<Response> {
-    auth::extract_user_from_headers(
-        &headers,
-        &state.app_ctx.jwt_secret,
-        Some(&DbTokenLookup {
-            db: state.app_ctx.db.clone(),
-        }),
-    )
-    .await
-    .ok_or(ServerError::Unauthorized)?;
+    authenticate_admin(&state.app_ctx, &headers).await?;
 
     let job_id = Uuid::parse_str(&id)
         .map_err(|_| ServerError::BadRequest("invalid job id".to_string()))?;
@@ -1375,12 +1410,19 @@ async fn sync_repo_mirrors(app_ctx: AppContext) {
                 }
             };
 
+            // Revérifiée ici : une ligne peut dater d'avant la validation à l'enregistrement.
+            if let Err(e) = git_core::parse_mirror_url(&mirror.remote_url) {
+                tracing::warn!("mirror sync: skipping {}/{}: {e}", owner_login, repo.name);
+                continue;
+            }
+
             // Refspecs explicites : sans elles, `git fetch <url>` dans un dépôt bare ne met à jour que
             // FETCH_HEAD, jamais les branches ni les tags — le « miroir » ne reflétait rien. `+` force la
             // mise à jour (réécritures d'historique en amont) et `--prune` retire ce qui a disparu en amont.
             let result = tokio::process::Command::new("git")
                 .arg("fetch")
                 .arg("--prune")
+                .arg("--")
                 .arg(&mirror.remote_url)
                 .arg("+refs/heads/*:refs/heads/*")
                 .arg("+refs/tags/*:refs/tags/*")
@@ -1555,10 +1597,8 @@ async fn download_artifact_handler(
         .next()
         .ok_or_else(|| ServerError::NotFound("repository not found".to_string()))?;
 
-    let user = auth::extract_user_from_headers(&headers, &state.app_ctx.jwt_secret, Some(&DbTokenLookup { db: state.app_ctx.db.clone() })).await;
-    let user_id = user.as_ref().map(|c| c.sub);
-    let allowed = user_has_repo_read_access(&state.app_ctx.db, &repo, user_id).await?;
-    if !allowed {
+    let user_id = authenticate(&state.app_ctx, &headers).await.map(|c| c.sub);
+    if repo_permission(&state.app_ctx.db, &repo, user_id).await?.is_none() {
         return Err(ServerError::Unauthorized);
     }
 
@@ -1581,59 +1621,16 @@ async fn download_artifact_handler(
         .into_response())
 }
 
-/// Mirrors `graphql_api::mutation::repo_permission`'s effective-permission
-/// computation (owner / org admin-or-owner / collaborator row / public
-/// visibility), collapsed to a plain read-access boolean since this route
-/// doesn't need the finer-grained `Permission` levels.
-async fn user_has_repo_read_access(
+/// Droit effectif sur un dépôt, mêmes règles qu'en SSH ; un anonyme n'a que la lecture des dépôts publics.
+async fn repo_permission(
     db: &hiqlite::Client,
     repo: &entity::repository::Model,
     user_id: Option<Uuid>,
-) -> ServerResult<bool> {
-    if !repo.is_private {
-        return Ok(true);
+) -> ServerResult<Option<auth::Permission>> {
+    match user_id {
+        Some(user_id) => ssh_server::permission::repo_permission(db, repo, user_id).await.map_err(internal),
+        None => Ok(auth::effective_permission(false, false, None, repo.is_private)),
     }
-    let Some(user_id) = user_id else {
-        return Ok(false);
-    };
-
-    let is_owner = repo.owner_type == "user" && repo.owner_id == user_id;
-
-    let is_admin_org_role = if repo.owner_type == "organization" {
-        db.query_as::<entity::org_member::Model, _>(
-            "SELECT * FROM org_members WHERE org_id = ?1 AND user_id = ?2",
-            params!(repo.owner_id.to_string(), user_id.to_string()),
-        )
-        .await?
-        .into_iter()
-        .next()
-        .map(|m| {
-            m.role == entity::org_member::role::OWNER
-                || m.role == entity::org_member::role::ADMIN
-        })
-        .unwrap_or(false)
-    } else {
-        false
-    };
-
-    let collaborator_perm = db
-        .query_as::<entity::repo_collaborator::Model, _>(
-            "SELECT * FROM repo_collaborators WHERE repo_id = ?1 AND user_id = ?2",
-            params!(repo.id.to_string(), user_id.to_string()),
-        )
-        .await?
-        .into_iter()
-        .next()
-        .map(|c| match c.permission.as_str() {
-            entity::repo_collaborator::permission::ADMIN => auth::Permission::Admin,
-            entity::repo_collaborator::permission::WRITE => auth::Permission::Write,
-            _ => auth::Permission::Read,
-        });
-
-    Ok(
-        auth::effective_permission(is_owner, is_admin_org_role, collaborator_perm, repo.is_private)
-            .is_some(),
-    )
 }
 
 /// Resolves the host port for a workspace container, either for an
@@ -1679,12 +1676,13 @@ async fn package_upload_handler(
     AxumPath((owner, name, version)): AxumPath<(String, String, String)>,
     body: Bytes,
 ) -> ServerResult<Response> {
-    let claims = auth::extract_user_from_headers(&headers, &state.app_ctx.jwt_secret, Some(&DbTokenLookup { db: state.app_ctx.db.clone() }))
-        .await
-        .ok_or(ServerError::Unauthorized)?;
+    let claims = authenticate(&state.app_ctx, &headers).await.ok_or(ServerError::Unauthorized)?;
     if claims.username != owner {
         return Err(ServerError::Unauthorized);
     }
+    // Les deux deviennent des noms de dossier. `+` est permis en plus : versions « 1.0.0+build ».
+    git_core::validate_slug(&name)?;
+    git_core::validate_slug(&version.replace('+', "-"))?;
 
     let owner_user = state
         .app_ctx

@@ -876,6 +876,7 @@ impl Executor {
         name: &str,
         container_path: &str,
     ) -> Result<ArtifactMeta, ActionsError> {
+        validate_artifact_name(name)?;
         let mut stream = self.docker.download_from_container(
             container_name,
             Some(DownloadFromContainerOptions {
@@ -904,5 +905,30 @@ impl Executor {
             file_path: file_path.to_string_lossy().to_string(),
             size_bytes: bytes.len() as i64,
         })
+    }
+}
+
+/// Le nom d'un artefact vient du fichier de workflow et devient un nom de fichier sur le serveur : il ne doit
+/// pas pouvoir désigner un autre dossier.
+fn validate_artifact_name(name: &str) -> Result<(), ActionsError> {
+    if name.is_empty() || name.contains(['/', '\\', ':', '"']) || name.chars().any(char::is_control) {
+        return Err(ActionsError::Artifact(format!("invalid artifact name {name:?}")));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn artifact_name_cannot_leave_run_directory() {
+        let executor = Executor::new(PathBuf::from("unused")).unwrap();
+        for name in ["../x", "/tmp/x", "a\\b", "C:x", ""] {
+            // Refusé avant tout échange avec Docker : l'erreur est celle du nom.
+            let err = executor.download_artifact("none", Uuid::nil(), name, "/x").await.unwrap_err();
+            assert!(err.to_string().contains("invalid artifact name"), "{name:?} : {err}");
+        }
+        assert!(validate_artifact_name("build output-1.0").is_ok());
     }
 }

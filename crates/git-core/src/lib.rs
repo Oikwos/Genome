@@ -16,4 +16,4 @@ pub use smart_http::{
     GitService,
 };
 pub use types::{CommitInfo, EntryKind, TreeEntry};
-pub use validate::validate_slug;
+pub use validate::{parse_mirror_url, validate_slug, MirrorTransport};
