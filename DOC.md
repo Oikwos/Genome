@@ -790,6 +790,7 @@ type RepositoryObject {
 	"""
 	Names of the Actions secrets configured for this repository. Values
 	are never exposed via GraphQL (write-only, standard practice).
+	Requires Admin permission on the repository.
 	"""
 	secretNames: [String!]!
 	branches: [BranchObject!]!
@@ -818,9 +819,13 @@ type RepositoryObject {
 	Kanban projects for this repository.
 	"""
 	projects: [ProjectObject!]!
+	"""
+	Requires Admin permission on the repository.
+	"""
 	webhooks: [WebhookObject!]!
 	"""
 	Users granted explicit collaborator access to this repository.
+	Requires Admin permission on the repository.
 	"""
 	collaborators: [CollaboratorObject!]!
 }
@@ -865,7 +870,10 @@ scalar UUID
 type UserObject {
 	id: UUID!
 	username: String!
-	email: String!
+	"""
+	Only visible to the user themselves and to site admins; `null` otherwise.
+	"""
+	email: String
 	isAdmin: Boolean!
 	avatarUrl: String
 	createdAt: DateTime!
@@ -1076,7 +1084,11 @@ code-server-only behavior. Access a workspace's default port through
 Genome's own domain via `GET /workspaces/:id/proxy/*path`, or an
 explicitly named port via `GET /workspaces/:id/proxy_port/:portName/*path`
 (both reverse-proxied to the container) rather than exposing raw container
-ports. `autoStopMinutes` + a background loop stop idle workspaces
+ports. Both require the owner's `Authorization: Bearer`/`token` header (401
+without it, 404 for anyone else). Ports are published on `127.0.0.1` of the
+Docker daemon's network namespace, which `server` must share; each workspace
+gets its own Docker network and default CPU/memory/PID limits.
+`autoStopMinutes` + a background loop stop idle workspaces
 automatically; `execInDevWorkspace` runs an arbitrary command inside a
 running workspace.
 
@@ -1125,6 +1137,11 @@ POSTed with `X-Genome-Event: <event>` and
 keyed with the webhook's `secret`) — verify this to authenticate the
 delivery as genuinely from your Genome instance. Delivery failures are
 logged and never fail the triggering mutation.
+
+Redirects are not followed, and targets resolving only to private, loopback,
+link-local, CGNAT, NAT64 or other non-public addresses are refused. The same
+rule applies to `setRepoMirror` remotes, so give a mirror's final URL. Set
+`ALLOW_PRIVATE_NETWORK_TARGETS=true` to reach your own private network.
 
 ---
 

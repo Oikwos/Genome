@@ -7,6 +7,7 @@ use bollard::container::{
 use bollard::exec::{CreateExecOptions, StartExecResults};
 use bollard::image::CreateImageOptions;
 use bollard::models::{HostConfig, PortBinding};
+use bollard::network::CreateNetworkOptions;
 use bollard::Docker;
 use futures_util::StreamExt;
 use rand::Rng;
@@ -29,6 +30,12 @@ const LABEL_PORT_PREFIX: &str = "genome.port.";
 /// explicit port list, preserving the pre-template single-port behavior.
 const DEFAULT_PORT_NAME: &str = "http";
 const DEFAULT_CONTAINER_PORT: u16 = 8080;
+/// Préfixe du réseau Docker propre à chaque espace : un voisin joindrait sinon son code-server sans mot de passe.
+const NETWORK_PREFIX: &str = "genome-ws-";
+/// Limites appliquées quand l'appelant n'en donne pas.
+const DEFAULT_CPU_LIMIT: f64 = 2.0;
+const DEFAULT_MEM_LIMIT_MB: i64 = 4096;
+const PIDS_LIMIT: i64 = 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkspaceHandle {
@@ -123,8 +130,8 @@ impl WorkspaceManager {
     ///   binding for backward compatibility with raw-image callers.
     /// * `repo_clone_url` - if provided, the repo is cloned into `/home/coder/project`
     ///   before the container's default process starts.
-    /// * `cpu_limit` - fractional CPU limit (e.g. `2.0` for two cores).
-    /// * `mem_limit_mb` - memory limit in megabytes.
+    /// * `cpu_limit` - fractional CPU limit (e.g. `2.0` for two cores), `DEFAULT_CPU_LIMIT` if `None`.
+    /// * `mem_limit_mb` - memory limit in megabytes, `DEFAULT_MEM_LIMIT_MB` if `None`.
     pub async fn create_workspace(
         &self,
         name: &str,
@@ -148,7 +155,6 @@ impl WorkspaceManager {
             ports.iter().map(|(n, p)| (n.to_string(), *p)).collect()
         };
 
-        let mut port_bindings = HashMap::new();
         let mut exposed_ports = HashMap::new();
         let mut host_ports = HashMap::new();
         let mut labels = HashMap::new();
@@ -158,24 +164,14 @@ impl WorkspaceManager {
         for (port_name, container_port) in &ports {
             let host_port = Self::random_host_port();
             let key = format!("{container_port}/tcp");
-            port_bindings.insert(
-                key.clone(),
-                Some(vec![PortBinding {
-                    host_ip: Some("0.0.0.0".to_string()),
-                    host_port: Some(host_port.to_string()),
-                }]),
-            );
             exposed_ports.insert(key, HashMap::new());
             labels.insert(format!("{LABEL_PORT_PREFIX}{port_name}"), container_port.to_string());
             host_ports.insert(port_name.clone(), host_port);
         }
 
-        let host_config = HostConfig {
-            nano_cpus: cpu_limit.map(|c| (c * 1_000_000_000.0) as i64),
-            memory: mem_limit_mb.map(|m| m * 1024 * 1024),
-            port_bindings: Some(port_bindings),
-            ..Default::default()
-        };
+        let network = format!("{NETWORK_PREFIX}{}", uuid::Uuid::new_v4());
+        let bindings = ports.iter().map(|(name, port)| (*port, host_ports[name]));
+        let host_config = host_config(&network, bindings, cpu_limit, mem_limit_mb);
 
         // If a repo URL is supplied, wrap the container's normal startup in a shell
         // command that first clones the repo, then hands off to whatever the base
@@ -240,14 +236,30 @@ impl WorkspaceManager {
             }
         }
 
-        let created = self
-            .docker
-            .create_container(Some(options), config)
+        self.docker
+            .create_network(CreateNetworkOptions {
+                name: network.as_str(),
+                driver: "bridge",
+                ..Default::default()
+            })
             .await?;
 
-        self.docker
+        let created = match self.docker.create_container(Some(options), config).await {
+            Ok(created) => created,
+            Err(e) => {
+                self.remove_network(&network).await;
+                return Err(e.into());
+            }
+        };
+
+        if let Err(e) = self
+            .docker
             .start_container(&created.id, None::<StartContainerOptions<String>>)
-            .await?;
+            .await
+        {
+            let _ = self.delete_workspace(&created.id).await;
+            return Err(e.into());
+        }
 
         Ok(WorkspaceHandle {
             container_id: created.id,
@@ -272,8 +284,17 @@ impl WorkspaceManager {
         Ok(())
     }
 
-    /// Stops and permanently removes a workspace container.
+    /// Stops and permanently removes a workspace container and its network.
     pub async fn delete_workspace(&self, container_id: &str) -> Result<()> {
+        // Absent pour un espace créé avant les réseaux dédiés.
+        let network = self
+            .docker
+            .inspect_container(container_id, None)
+            .await?
+            .host_config
+            .and_then(|h| h.network_mode)
+            .filter(|n| n.starts_with(NETWORK_PREFIX));
+
         let _ = self
             .docker
             .stop_container(container_id, None::<StopContainerOptions>)
@@ -288,7 +309,16 @@ impl WorkspaceManager {
                 }),
             )
             .await?;
+        if let Some(network) = network {
+            self.remove_network(&network).await;
+        }
         Ok(())
+    }
+
+    async fn remove_network(&self, network: &str) {
+        if let Err(e) = self.docker.remove_network(network).await {
+            tracing::warn!("failed to remove workspace network {network}: {e}");
+        }
     }
 
     /// Returns the current status of a workspace container.
@@ -432,8 +462,77 @@ impl WorkspaceManager {
     }
 }
 
+/// Ports publiés sur la boucle locale seulement : le proxy authentifié de Genome est le seul accès.
+fn host_config(
+    network: &str,
+    bindings: impl Iterator<Item = (u16, u16)>,
+    cpu_limit: Option<f64>,
+    mem_limit_mb: Option<i64>,
+) -> HostConfig {
+    let port_bindings = bindings
+        .map(|(container_port, host_port)| {
+            let binding = PortBinding {
+                host_ip: Some("127.0.0.1".to_string()),
+                host_port: Some(host_port.to_string()),
+            };
+            (format!("{container_port}/tcp"), Some(vec![binding]))
+        })
+        .collect();
+    HostConfig {
+        nano_cpus: Some((cpu_limit.unwrap_or(DEFAULT_CPU_LIMIT) * 1_000_000_000.0) as i64),
+        memory: Some(mem_limit_mb.unwrap_or(DEFAULT_MEM_LIMIT_MB) * 1024 * 1024),
+        pids_limit: Some(PIDS_LIMIT),
+        network_mode: Some(network.to_string()),
+        port_bindings: Some(port_bindings),
+        ..Default::default()
+    }
+}
+
 /// Very small shell-escaping helper for interpolating a URL into a `/bin/sh -c` string.
 /// Wraps the value in single quotes and escapes any embedded single quotes.
 fn shell_escape(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn workspace_ports_are_loopback_only_and_resources_bounded() {
+        let config = host_config("net", [(8080, 23456)].into_iter(), None, None);
+        let bindings = config.port_bindings.unwrap();
+        let binding = &bindings["8080/tcp"].as_ref().unwrap()[0];
+        assert_eq!(binding.host_ip.as_deref(), Some("127.0.0.1"));
+        assert_eq!(binding.host_port.as_deref(), Some("23456"));
+        assert_eq!(config.network_mode.as_deref(), Some("net"));
+        assert!(config.memory.unwrap() > 0 && config.nano_cpus.unwrap() > 0 && config.pids_limit.unwrap() > 0);
+    }
+
+    /// Contre un vrai démon Docker : toujours présent en CI, facultatif sur un poste.
+    #[tokio::test]
+    async fn each_workspace_has_its_own_network_removed_with_it() {
+        let manager = WorkspaceManager::connect_local().unwrap();
+        if manager.docker.ping().await.is_err() {
+            assert!(std::env::var_os("CI").is_none(), "Docker est requis en CI");
+            return;
+        }
+        let suffix = uuid::Uuid::new_v4().simple().to_string();
+        let mut spaces = Vec::new();
+        for prefix in ["a", "b"] {
+            let name = format!("{prefix}{suffix}");
+            let space = manager
+                .create_workspace(&name, "busybox:stable", &[], None, None, None, "alice")
+                .await
+                .unwrap();
+            let host = manager.docker.inspect_container(&space.container_id, None).await.unwrap().host_config.unwrap();
+            spaces.push((space.container_id, host.network_mode.unwrap()));
+        }
+        assert_ne!(spaces[0].1, spaces[1].1);
+        for (container_id, network) in spaces {
+            assert!(manager.docker.inspect_network::<String>(&network, None).await.is_ok());
+            manager.delete_workspace(&container_id).await.unwrap();
+            assert!(manager.docker.inspect_network::<String>(&network, None).await.is_err());
+        }
+    }
 }

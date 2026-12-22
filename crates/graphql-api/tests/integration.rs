@@ -91,7 +91,7 @@ async fn test_schema() -> (GraphQLSchema, AppContext, tempfile::TempDir) {
     let workspace_manager = Arc::new(
         dev_env::WorkspaceManager::connect_local().expect("failed to construct WorkspaceManager"),
     );
-    let webhook_dispatcher = Arc::new(webhooks::WebhookDispatcher::new(db.clone()));
+    let webhook_dispatcher = Arc::new(webhooks::WebhookDispatcher::new(db.clone(), webhooks::NetGuard::new(false)));
 
     let app_ctx = AppContext {
         db,
@@ -608,4 +608,51 @@ async fn required_reviews_ignore_author_and_readers() {
     // La protection est satisfaite : l'erreur restante vient de git (dépôt vide, branches absentes).
     let resp = exec_as(&schema, &merge, claims_for(&owner)).await;
     assert!(!resp.errors[0].message.contains("branch protection"), "{:?}", resp.errors);
+}
+
+/// Sur un dépôt public, la configuration est réservée à son administrateur et l'e-mail à l'intéressé.
+#[tokio::test]
+async fn public_repository_hides_settings_and_emails() {
+    let (schema, app, _tmp) = test_schema().await;
+    let mut users = Vec::new();
+    for prefix in ["own", "out"] {
+        let username = unique(prefix);
+        users.push(register_user(&schema, &app, &username, &format!("{username}@example.com")).await);
+    }
+    let (owner, outsider) = (&users[0], &users[1]);
+
+    let create = r#"mutation { createRepository(name: "pub", isPrivate: false) { id } }"#;
+    let resp = exec_as(&schema, create, claims_for(owner)).await;
+    assert_no_errors(&resp);
+    let repo_id = data_json(resp)["createRepository"]["id"].as_str().unwrap().to_string();
+    let hook = format!(
+        r#"mutation {{ createWebhook(repoId: "{repo_id}", targetUrl: "https://hooks.example.com/token", secret: "s", events: ["push"]) {{ id }} }}"#
+    );
+    assert_no_errors(&exec_as(&schema, &hook, claims_for(owner)).await);
+
+    for field in ["webhooks { targetUrl }", "secretNames", "collaborators { permission }"] {
+        let query = format!(r#"{{ repository(owner: "{}", name: "pub") {{ name {field} }} }}"#, owner.username);
+        let anonymous = exec(&schema, &query).await;
+        assert!(!anonymous.errors.is_empty(), "{field} lisible par un anonyme");
+        let other = exec_as(&schema, &query, claims_for(outsider)).await;
+        assert!(!other.errors.is_empty(), "{field} lisible par un tiers");
+        assert_no_errors(&exec_as(&schema, &query, claims_for(owner)).await);
+    }
+
+    let query = format!(r#"{{ user(username: "{}") {{ username email }} }}"#, owner.username);
+    let email = |resp: async_graphql::Response| {
+        assert_no_errors(&resp);
+        data_json(resp)["user"]["email"].clone()
+    };
+    assert_eq!(email(exec(&schema, &query).await), json!(null));
+    assert_eq!(email(exec_as(&schema, &query, claims_for(outsider)).await), json!(null));
+    assert_eq!(email(exec_as(&schema, &query, claims_for(owner)).await), json!(owner.email));
+    let admin = auth::Claims { is_admin: true, ..claims_for(outsider) };
+    assert_eq!(email(exec_as(&schema, &query, admin).await), json!(owner.email));
+
+    // La connexion part d'une requête anonyme, mais répond à l'intéressé.
+    let login = format!(r#"mutation {{ login(username: "{}", password: "hunter2222") {{ user {{ email }} }} }}"#, owner.username);
+    let resp = exec(&schema, &login).await;
+    assert_no_errors(&resp);
+    assert_eq!(data_json(resp)["login"]["user"]["email"], json!(owner.email));
 }

@@ -47,6 +47,10 @@ pub struct Config {
     /// immediately with no `register`/`login` step ever required. Intended
     /// for deployments with no interactive/web usage at all.
     pub admin_bootstrap_token: Option<String>,
+    /// Set to `true` to let webhooks and repository mirrors reach private,
+    /// loopback and link-local addresses, and follow the environment's HTTP
+    /// proxy. Refused by default: their URLs are chosen by users.
+    pub allow_private_network_targets: bool,
 }
 
 impl Config {
@@ -90,6 +94,8 @@ impl Config {
         });
 
         let admin_bootstrap_token = std::env::var("ADMIN_BOOTSTRAP_TOKEN").ok();
+        let allow_private_network_targets =
+            std::env::var("ALLOW_PRIVATE_NETWORK_TARGETS").is_ok_and(|v| v == "true" || v == "1");
 
         Ok(Config {
             data_dir,
@@ -105,6 +111,7 @@ impl Config {
             frontend_url,
             packages_root_path,
             admin_bootstrap_token,
+            allow_private_network_targets,
         })
     }
 }

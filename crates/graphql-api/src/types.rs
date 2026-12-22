@@ -4,13 +4,19 @@ use chrono::{DateTime, Utc};
 use hiqlite::params;
 use uuid::Uuid;
 
-use crate::context::AppContext;
+use crate::context::{AppContext, RequestContext};
+use crate::mutation::{find_repo, require_perm};
 
 #[derive(SimpleObject, Clone)]
+#[graphql(complex)]
 pub struct UserObject {
     pub id: Uuid,
     pub username: String,
+    #[graphql(skip)]
     pub email: String,
+    /// Vrai si la réponse s'adresse à l'intéressé alors que la requête était encore anonyme (`register`, `login`).
+    #[graphql(skip)]
+    pub is_self: bool,
     pub is_admin: bool,
     pub avatar_url: Option<String>,
     pub created_at: DateTime<Utc>,
@@ -23,11 +29,28 @@ impl From<entity::user::Model> for UserObject {
             id: m.id,
             username: m.username,
             email: m.email,
+            is_self: false,
             is_admin: m.is_admin,
             avatar_url: m.avatar_url,
             created_at: m.created_at,
             deactivated_at: m.deactivated_at,
         }
+    }
+}
+
+impl UserObject {
+    pub fn own(m: entity::user::Model) -> Self {
+        Self { is_self: true, ..Self::from(m) }
+    }
+}
+
+#[ComplexObject]
+impl UserObject {
+    /// Only visible to the user themselves and to site admins; `null` otherwise.
+    async fn email(&self, ctx: &Context<'_>) -> async_graphql::Result<Option<&str>> {
+        let viewer = ctx.data::<RequestContext>()?.user.as_ref();
+        let visible = self.is_self || viewer.is_some_and(|v| v.is_admin || v.sub == self.id);
+        Ok(visible.then_some(self.email.as_str()))
     }
 }
 
@@ -64,6 +87,16 @@ impl RepositoryObject {
             created_at: m.created_at,
             owner_login,
         }
+    }
+
+    /// Réserve un champ de configuration aux administrateurs du dépôt.
+    async fn require_admin(&self, ctx: &Context<'_>) -> async_graphql::Result<()> {
+        let app = ctx.data::<AppContext>()?;
+        let Some(user) = &ctx.data::<RequestContext>()?.user else {
+            return Err(async_graphql::Error::new("unauthenticated"));
+        };
+        let repo = find_repo(app, self.id).await?;
+        require_perm(app, &repo, user.sub, auth::Permission::Admin).await
     }
 }
 
@@ -157,7 +190,9 @@ impl RepositoryObject {
 
     /// Names of the Actions secrets configured for this repository. Values
     /// are never exposed via GraphQL (write-only, standard practice).
+    /// Requires Admin permission on the repository.
     async fn secret_names(&self, ctx: &Context<'_>) -> async_graphql::Result<Vec<String>> {
+        self.require_admin(ctx).await?;
         let app = ctx.data::<AppContext>()?;
         let secrets = app
             .db
@@ -328,7 +363,9 @@ impl RepositoryObject {
         Ok(projects.into_iter().map(ProjectObject::from).collect())
     }
 
+    /// Requires Admin permission on the repository.
     async fn webhooks(&self, ctx: &Context<'_>) -> async_graphql::Result<Vec<WebhookObject>> {
+        self.require_admin(ctx).await?;
         let app = ctx.data::<AppContext>()?;
         let hooks = app
             .db
@@ -341,7 +378,9 @@ impl RepositoryObject {
     }
 
     /// Users granted explicit collaborator access to this repository.
+    /// Requires Admin permission on the repository.
     async fn collaborators(&self, ctx: &Context<'_>) -> async_graphql::Result<Vec<CollaboratorObject>> {
+        self.require_admin(ctx).await?;
         let app = ctx.data::<AppContext>()?;
         let collabs = app
             .db

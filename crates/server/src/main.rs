@@ -231,7 +231,8 @@ async fn main() -> anyhow::Result<()> {
         &config.docker_socket_path,
     )?);
     let workspace_manager = Arc::new(dev_env::WorkspaceManager::connect_socket(&config.docker_socket_path)?);
-    let webhook_dispatcher = Arc::new(webhooks::WebhookDispatcher::new(db.clone()));
+    let net_guard = webhooks::NetGuard::new(config.allow_private_network_targets);
+    let webhook_dispatcher = Arc::new(webhooks::WebhookDispatcher::new(db.clone(), net_guard.clone()));
 
     let app_ctx = AppContext {
         db: db.clone(),
@@ -267,7 +268,7 @@ async fn main() -> anyhow::Result<()> {
     );
 
     tokio::spawn(auto_stop_dev_workspaces(app_ctx.clone()));
-    tokio::spawn(sync_repo_mirrors(app_ctx));
+    tokio::spawn(sync_repo_mirrors(app_ctx, net_guard));
 
     // CORS is intentionally permissive (the frontend runs on a different
     // port/origin by design). `CorsLayer::permissive()` allows any origin,
@@ -1155,30 +1156,45 @@ fn hiqlite_secret(seed: &str, purpose: &str) -> String {
 async fn bootstrap_admin_token(db: &hiqlite::Client, bootstrap_token: &str) -> anyhow::Result<()> {
     let token_hash = auth::hash_token(bootstrap_token);
 
-    let existing = db
-        .query_as::<entity::access_token::Model, _>(
-            "SELECT * FROM access_tokens WHERE token_hash = ?1",
-            params!(token_hash.clone()),
-        )
-        .await?;
-    if !existing.is_empty() {
-        tracing::info!("admin bootstrap token already provisioned, skipping");
-        return Ok(());
-    }
-
-    const BOOTSTRAP_USERNAME: &str = "admin";
-    let admin_user = db
+    let owner = db
         .query_as::<entity::user::Model, _>(
-            "SELECT * FROM users WHERE username = ?1",
-            params!(BOOTSTRAP_USERNAME.to_string()),
+            "SELECT * FROM users WHERE id IN (SELECT user_id FROM access_tokens WHERE token_hash = ?1)",
+            params!(token_hash.clone()),
         )
         .await?
         .into_iter()
         .next();
+    if owner.is_some_and(|u| u.is_admin) {
+        tracing::info!("admin bootstrap token already provisioned, skipping");
+        return Ok(());
+    }
 
+    let mut username = "admin".to_string();
+    let admin_user = db
+        .query_as::<entity::user::Model, _>(
+            "SELECT * FROM users WHERE username = ?1",
+            params!(username.clone()),
+        )
+        .await?
+        .into_iter()
+        .next();
+    let org = db
+        .query_as::<entity::organization::Model, _>(
+            "SELECT * FROM organizations WHERE name = ?1",
+            params!(username.clone()),
+        )
+        .await?;
+
+    let name_taken = admin_user.is_some() || !org.is_empty();
     let admin_user_id = match admin_user {
-        Some(u) => u.id,
-        None => {
+        Some(u) if u.is_admin => u.id,
+        _ => {
+            // L'inscription est ouverte : un compte « admin » sans droits appartient à un inconnu, qui
+            // partagerait l'identité du jeton.
+            if name_taken {
+                username = format!("admin-{}", &Uuid::new_v4().simple().to_string()[..12]);
+                tracing::warn!("login 'admin' is taken by a non-admin account, using '{username}' instead");
+            }
             let id = Uuid::new_v4();
             // No one is ever meant to log in as this account with a
             // password -- it exists solely to own the bootstrap PAT -- so
@@ -1191,19 +1207,22 @@ async fn bootstrap_admin_token(db: &hiqlite::Client, bootstrap_token: &str) -> a
                  VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6, NULL)",
                 params!(
                     id.to_string(),
-                    BOOTSTRAP_USERNAME.to_string(),
-                    "admin@localhost".to_string(),
+                    username.clone(),
+                    format!("{username}@localhost"),
                     password_hash,
                     1i64,
                     chrono::Utc::now().to_rfc3339()
                 ),
             )
             .await?;
-            tracing::info!("created bootstrap admin user '{BOOTSTRAP_USERNAME}'");
+            tracing::info!("created bootstrap admin user '{username}'");
             id
         }
     };
 
+    // Détache le jeton d'un compte sans droits auquel une version précédente l'aurait donné.
+    db.execute("DELETE FROM access_tokens WHERE token_hash = ?1", params!(token_hash.clone()))
+        .await?;
     db.execute(
         "INSERT INTO access_tokens (id, user_id, token_hash, name, scopes, expires_at) \
          VALUES (?1, ?2, ?3, ?4, ?5, NULL)",
@@ -1326,7 +1345,7 @@ async fn auto_stop_dev_workspaces(app_ctx: AppContext) {
 /// Background task: every 60s, fetch updates for any repo mirror whose sync
 /// interval has elapsed, via `git fetch --prune <remote_url>` run in the
 /// repository's bare directory.
-async fn sync_repo_mirrors(app_ctx: AppContext) {
+async fn sync_repo_mirrors(app_ctx: AppContext, net_guard: webhooks::NetGuard) {
     let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
     loop {
         interval.tick().await;
@@ -1416,14 +1435,23 @@ async fn sync_repo_mirrors(app_ctx: AppContext) {
                 continue;
             }
 
+            let (git_options, remote_url) = match net_guard.git_remote(&mirror.remote_url).await {
+                Ok(remote) => remote,
+                Err(e) => {
+                    tracing::warn!("mirror sync: skipping {}/{}: {e}", owner_login, repo.name);
+                    continue;
+                }
+            };
+
             // Refspecs explicites : sans elles, `git fetch <url>` dans un dépôt bare ne met à jour que
             // FETCH_HEAD, jamais les branches ni les tags — le « miroir » ne reflétait rien. `+` force la
             // mise à jour (réécritures d'historique en amont) et `--prune` retire ce qui a disparu en amont.
             let result = tokio::process::Command::new("git")
+                .args(git_options)
                 .arg("fetch")
                 .arg("--prune")
                 .arg("--")
-                .arg(&mirror.remote_url)
+                .arg(&remote_url)
                 .arg("+refs/heads/*:refs/heads/*")
                 .arg("+refs/tags/*:refs/tags/*")
                 .current_dir(&repo_path)
@@ -1491,6 +1519,7 @@ async fn proxy_workspace_request(
     path: String,
     req: Request,
 ) -> ServerResult<Response> {
+    let claims = authenticate(&state.app_ctx, req.headers()).await.ok_or(ServerError::Unauthorized)?;
     let workspace_id = Uuid::parse_str(&id)
         .map_err(|_| ServerError::BadRequest("invalid workspace id".to_string()))?;
 
@@ -1504,6 +1533,8 @@ async fn proxy_workspace_request(
         .await?
         .into_iter()
         .next()
+        // code-server tourne sans mot de passe : ce contrôle est sa seule protection.
+        .filter(|w| w.owner_id == claims.sub)
         .ok_or_else(|| ServerError::NotFound(format!("workspace {id} not found")))?;
 
     if workspace.runner_id.is_some() {
