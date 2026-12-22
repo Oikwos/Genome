@@ -26,7 +26,8 @@ pub async fn proxy_to_workspace(
 
     let mut headers = reqwest::header::HeaderMap::new();
     for (name, value) in req.headers().iter() {
-        if name == axum::http::header::HOST {
+        // `Authorization` est destiné à Genome : le code du conteneur ne doit pas recevoir le jeton.
+        if name == axum::http::header::HOST || name == axum::http::header::AUTHORIZATION {
             continue;
         }
         if let Ok(v) = reqwest::header::HeaderValue::from_bytes(value.as_bytes()) {
@@ -36,7 +37,9 @@ pub async fn proxy_to_workspace(
         }
     }
 
-    let body_bytes = axum::body::to_bytes(req.into_body(), usize::MAX)
+    // Corps gardé en mémoire : borné pour qu'une requête ne puisse pas épuiser celle du serveur.
+    const MAX_BODY_BYTES: usize = 100 * 1024 * 1024;
+    let body_bytes = axum::body::to_bytes(req.into_body(), MAX_BODY_BYTES)
         .await
         .map_err(|e| crate::DevEnvError::InvalidRequest(e.to_string()))?;
 

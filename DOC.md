@@ -1046,7 +1046,7 @@ that a runner can never pick up, avoiding double execution).
 
 ```bash
 export GENOME_SERVER_URL="http://genome-server:8000"
-export GENOME_RUNNER_TOKEN="<a PAT from createAccessToken>"
+export GENOME_RUNNER_TOKEN="<a site admin's PAT>"
 export DOCKER_SOCKET_PATH="/var/run/docker.sock"
 cargo run -p runner   # or the `runner` binary in the release image
 ```

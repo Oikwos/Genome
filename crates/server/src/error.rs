@@ -51,7 +51,15 @@ impl IntoResponse for ServerError {
             ServerError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         };
 
-        (status, self.to_string()).into_response()
+        let mut response = (status, self.to_string()).into_response();
+        if status == StatusCode::UNAUTHORIZED {
+            // Sans ce défi, un client git ne propose jamais ses identifiants.
+            response.headers_mut().insert(
+                axum::http::header::WWW_AUTHENTICATE,
+                axum::http::HeaderValue::from_static("Basic realm=\"Genome\""),
+            );
+        }
+        response
     }
 }
 
