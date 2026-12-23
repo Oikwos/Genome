@@ -146,8 +146,14 @@ Three ways to authenticate, all via the `Authorization` header:
    `login` mutation is ever required** for a pure-API deployment.
 
 `register`/`login` remain available (useful for a human admin bootstrapping
-via your own UI, or multi-user setups where new accounts self-register), but
+via your own UI, or multi-user setups), but
 nothing in the platform *requires* them if `ADMIN_BOOTSTRAP_TOKEN` is used.
+
+`register` is closed by default: it works for the very first account, then only
+for site admins. Set `ALLOW_REGISTRATION=true` to let anyone sign up; an account
+can run code (workflows, dev workspaces), so think twice on a public instance.
+Each CI job container is capped by `JOB_CPU_LIMIT` (2), `JOB_MEMORY_LIMIT_MB`
+(2048) and `JOB_PIDS_LIMIT` (1024).
 
 ### End-to-end example (pure API, no login)
 

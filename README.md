@@ -54,6 +54,9 @@ curl -s localhost:8000/graphql -H "Authorization: Bearer $TOKEN" -H 'Content-Typ
 # use the returned token as: -H "Authorization: token genome_pat_..."
 ```
 
+Only the first account can sign up this way. After that, `register` is reserved
+to site admins unless `ALLOW_REGISTRATION=true` is set.
+
 For pure automation deployments, set `ADMIN_BOOTSTRAP_TOKEN` instead —
 it provisions an admin user and a matching access token on first startup,
 so no `register`/`login` round-trip is ever needed.

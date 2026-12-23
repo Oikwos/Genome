@@ -226,6 +226,23 @@ async fn require_free_login(app: &AppContext, login: &str) -> async_graphql::Res
     Ok(())
 }
 
+/// Un compte exécute du code (workflows, espaces de dev) : seul un admin en crée, sauf inscription ouverte par
+/// `ALLOW_REGISTRATION` ou base encore sans aucun compte.
+async fn require_may_register(app: &AppContext, req: &RequestContext) -> async_graphql::Result<()> {
+    if app.allow_registration || req.user.as_ref().is_some_and(|claims| claims.is_admin) {
+        return Ok(());
+    }
+    let first = app
+        .db
+        .query_as::<entity::user::Model, _>("SELECT * FROM users LIMIT 1", params!())
+        .await?
+        .is_empty();
+    if !first {
+        return Err(async_graphql::Error::new("registration is closed"));
+    }
+    Ok(())
+}
+
 fn require_user<'a>(req: &'a RequestContext) -> async_graphql::Result<&'a Claims> {
     req.user
         .as_ref()
@@ -363,7 +380,8 @@ pub(crate) async fn load_repo_secrets(
 
 #[Object]
 impl MutationRoot {
-    /// Creates a new user account with an argon2-hashed password.
+    /// Creates a new user account with an argon2-hashed password. Site admins only,
+    /// unless `ALLOW_REGISTRATION=true` or no account exists yet.
     async fn register(
         &self,
         ctx: &Context<'_>,
@@ -371,11 +389,12 @@ impl MutationRoot {
         email: String,
         password: String,
     ) -> async_graphql::Result<UserObject> {
+        let app = ctx.data::<AppContext>()?;
+        require_may_register(app, ctx.data::<RequestContext>()?).await?;
         validate_username(&username)?;
         validate_email(&email)?;
         validate_password(&password)?;
 
-        let app = ctx.data::<AppContext>()?;
         require_free_login(app, &username).await?;
         let password_hash = auth::hash_password(&password)
             .map_err(|e| async_graphql::Error::new(e.to_string()))?;

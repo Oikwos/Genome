@@ -12,6 +12,8 @@ pub struct AppContext {
     pub actions_executor: Arc<actions::Executor>,
     pub workspace_manager: Arc<dev_env::WorkspaceManager>,
     pub webhook_dispatcher: Arc<webhooks::WebhookDispatcher>,
+    /// Inscription ouverte à tous ; sinon réservée aux admins, sauf pour le tout premier compte.
+    pub allow_registration: bool,
 }
 
 /// Per-request context, holding the authenticated user's claims (if any).
