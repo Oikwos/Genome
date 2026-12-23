@@ -50,3 +50,14 @@ secrets_encryption_key = "change-me-32-bytes-base64-encoded=="
 # private, loopback and link-local addresses. Refused by default.
 # Env: ALLOW_PRIVATE_NETWORK_TARGETS
 # allow_private_network_targets = false
+
+# Optional. Set to `true` to let anyone create an account. Closed by default,
+# except for the very first account; site admins can always create accounts.
+# Env: ALLOW_REGISTRATION
+# allow_registration = false
+
+# Optional. Ceilings of each CI job container (read by `server` and `runner`).
+# Env: JOB_CPU_LIMIT, JOB_MEMORY_LIMIT_MB, JOB_PIDS_LIMIT
+# job_cpu_limit = 2
+# job_memory_limit_mb = 2048
+# job_pids_limit = 1024

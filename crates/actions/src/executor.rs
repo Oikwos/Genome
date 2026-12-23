@@ -9,6 +9,7 @@ use bollard::container::{
 };
 use bollard::exec::{CreateExecOptions, StartExecResults};
 use bollard::image::{BuildImageOptions, CreateImageOptions};
+use bollard::secret::HostConfig;
 use bollard::Docker;
 use futures_util::StreamExt;
 use uuid::Uuid;
@@ -41,12 +42,50 @@ pub struct JobResult {
     pub artifacts: Vec<ArtifactMeta>,
 }
 
+/// Plafonds de chaque conteneur de job (et des actions Docker qu'il lance).
+#[derive(Debug, Clone, Copy)]
+struct JobLimits {
+    cpus: f64,
+    memory_mb: i64,
+    pids: i64,
+}
+
+impl JobLimits {
+    fn from_env() -> JobLimits {
+        fn read<T: std::str::FromStr + PartialOrd + Default>(name: &str, default: T) -> T {
+            let value = std::env::var(name).ok().and_then(|v| v.trim().parse().ok());
+            value.filter(|v| *v > T::default()).unwrap_or(default)
+        }
+        JobLimits {
+            cpus: read("JOB_CPU_LIMIT", 2.0),
+            memory_mb: read("JOB_MEMORY_LIMIT_MB", 2048),
+            pids: read("JOB_PIDS_LIMIT", 1024),
+        }
+    }
+
+    fn memory_bytes(self) -> i64 {
+        self.memory_mb * 1024 * 1024
+    }
+
+    fn host_config(self) -> HostConfig {
+        HostConfig {
+            nano_cpus: Some((self.cpus * 1_000_000_000.0) as i64),
+            memory: Some(self.memory_bytes()),
+            // Égal à la mémoire : pas de swap en plus.
+            memory_swap: Some(self.memory_bytes()),
+            pids_limit: Some(self.pids),
+            ..Default::default()
+        }
+    }
+}
+
 /// Executes workflow jobs inside disposable Docker containers.
 pub struct Executor {
     docker: Docker,
     /// Base directory under which per-run artifact tarballs are written:
     /// `{artifacts_root}/{run_id}/{artifact_name}.tar`.
     artifacts_root: PathBuf,
+    limits: JobLimits,
 }
 
 impl Executor {
@@ -55,7 +94,7 @@ impl Executor {
     pub fn new(artifacts_root: PathBuf) -> Result<Executor, ActionsError> {
         let docker =
             Docker::connect_with_local_defaults().map_err(ActionsError::Docker)?;
-        Ok(Executor { docker, artifacts_root })
+        Ok(Executor { docker, artifacts_root, limits: JobLimits::from_env() })
     }
 
     /// Connect to a specific Docker (or Docker-API-compatible, e.g.
@@ -66,7 +105,7 @@ impl Executor {
     pub fn new_with_socket(artifacts_root: PathBuf, docker_socket_path: &str) -> Result<Executor, ActionsError> {
         let docker = Docker::connect_with_socket(docker_socket_path, 120, bollard::API_DEFAULT_VERSION)
             .map_err(ActionsError::Docker)?;
-        Ok(Executor { docker, artifacts_root })
+        Ok(Executor { docker, artifacts_root, limits: JobLimits::from_env() })
     }
 
     /// Map a `runs-on:` value to a concrete Docker image tag.
@@ -142,6 +181,7 @@ impl Executor {
             env: Some(env_vars.clone()),
             working_dir: Some("/workspace".to_string()),
             tty: Some(true),
+            host_config: Some(self.limits.host_config()),
             ..Default::default()
         };
 
@@ -572,6 +612,7 @@ impl Executor {
             cmd,
             env: Some(env),
             working_dir: Some("/workspace".to_string()),
+            host_config: Some(self.limits.host_config()),
             ..Default::default()
         };
 
@@ -682,6 +723,10 @@ impl Executor {
                 dockerfile: dockerfile_relative,
                 t: tag.clone(),
                 rm: true,
+                memory: Some(self.limits.memory_bytes() as u64),
+                memswap: Some(self.limits.memory_bytes()),
+                cpuperiod: Some(100_000),
+                cpuquota: Some((self.limits.cpus * 100_000.0) as u64),
                 ..Default::default()
             },
             None,
@@ -742,6 +787,7 @@ impl Executor {
             ]),
             env: Some(env),
             working_dir: Some("/workspace".to_string()),
+            host_config: Some(self.limits.host_config()),
             ..Default::default()
         };
 
@@ -920,6 +966,15 @@ fn validate_artifact_name(name: &str) -> Result<(), ActionsError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn job_containers_are_limited() {
+        let host = JobLimits { cpus: 1.5, memory_mb: 512, pids: 64 }.host_config();
+        assert_eq!(host.nano_cpus, Some(1_500_000_000));
+        assert_eq!(host.memory, Some(512 * 1024 * 1024));
+        assert_eq!(host.memory_swap, host.memory);
+        assert_eq!(host.pids_limit, Some(64));
+    }
 
     #[tokio::test]
     async fn artifact_name_cannot_leave_run_directory() {

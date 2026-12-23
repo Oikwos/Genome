@@ -51,6 +51,10 @@ pub struct Config {
     /// loopback and link-local addresses, and follow the environment's HTTP
     /// proxy. Refused by default: their URLs are chosen by users.
     pub allow_private_network_targets: bool,
+    /// Set to `true` to let anyone create an account. Closed by default,
+    /// except for the very first account: an account runs code (workflows,
+    /// dev workspaces). Site admins can always create accounts with `register`.
+    pub allow_registration: bool,
 }
 
 impl Config {
@@ -96,6 +100,8 @@ impl Config {
         let admin_bootstrap_token = std::env::var("ADMIN_BOOTSTRAP_TOKEN").ok();
         let allow_private_network_targets =
             std::env::var("ALLOW_PRIVATE_NETWORK_TARGETS").is_ok_and(|v| v == "true" || v == "1");
+        let allow_registration =
+            std::env::var("ALLOW_REGISTRATION").is_ok_and(|v| v == "true" || v == "1");
 
         Ok(Config {
             data_dir,
@@ -112,6 +118,7 @@ impl Config {
             packages_root_path,
             admin_bootstrap_token,
             allow_private_network_targets,
+            allow_registration,
         })
     }
 }

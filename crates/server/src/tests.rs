@@ -77,6 +77,7 @@ async fn fixture(api_port: u16) -> Fixture {
         actions_executor: Arc::new(actions::Executor::new(root.join("artifacts")).unwrap()),
         workspace_manager: Arc::new(dev_env::WorkspaceManager::connect_local().unwrap()),
         webhook_dispatcher: Arc::new(webhooks::WebhookDispatcher::new(db, webhooks::NetGuard::new(false))),
+        allow_registration: false,
     };
     let config = Config {
         data_dir: String::new(),
@@ -93,6 +94,7 @@ async fn fixture(api_port: u16) -> Fixture {
         packages_root_path: root.join("packages").to_string_lossy().to_string(),
         admin_bootstrap_token: None,
         allow_private_network_targets: false,
+        allow_registration: false,
     };
     let schema = graphql_api::build_schema(app_ctx.clone());
     Fixture { state: ServerState { schema, app_ctx, config }, _tmp: tmp }

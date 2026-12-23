@@ -100,6 +100,7 @@ async fn test_schema() -> (GraphQLSchema, AppContext, tempfile::TempDir) {
         actions_executor,
         workspace_manager,
         webhook_dispatcher,
+        allow_registration: true,
     };
 
     let schema = build_schema(app_ctx.clone());
@@ -492,6 +493,22 @@ async fn create_issue_on_private_repo_by_unrelated_user_is_forbidden() {
         !resp.errors.is_empty(),
         "an unrelated user should be forbidden from creating an issue on a private repo"
     );
+}
+
+/// Inscription fermée : le premier compte passe, puis seul un admin en crée (c'est ainsi qu'OxaDash procède).
+#[tokio::test]
+async fn closed_registration_only_lets_admins_create_accounts() {
+    let (_, mut app, _tmp) = test_schema().await;
+    app.allow_registration = false;
+    let schema = build_schema(app.clone());
+    let first = register_user(&schema, &app, "alice", "alice@example.com").await;
+
+    let register = r#"mutation { register(username: "mallory", email: "m@example.com", password: "hunter2222") { id } }"#;
+    for resp in [exec(&schema, register).await, exec_as(&schema, register, claims_for(&first)).await] {
+        assert_eq!(resp.errors[0].message, "registration is closed");
+    }
+    let admin = auth::Claims { is_admin: true, ..claims_for(&first) };
+    assert_no_errors(&exec_as(&schema, register, admin).await);
 }
 
 /// Un dépôt privé est invisible pour un anonyme et pour un tiers, et lisible par son propriétaire. Un tiers ne

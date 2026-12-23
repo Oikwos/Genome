@@ -241,6 +241,7 @@ async fn main() -> anyhow::Result<()> {
         actions_executor: actions_executor.clone(),
         workspace_manager: workspace_manager.clone(),
         webhook_dispatcher: webhook_dispatcher.clone(),
+        allow_registration: config.allow_registration,
     };
 
     let schema = graphql_api::build_schema(app_ctx.clone());
